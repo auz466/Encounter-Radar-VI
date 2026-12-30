@@ -1,0 +1,23 @@
+# Native Linux mod for PengVIn (ABI v1.6): detects nearby ambient events and
+# interactive encounters, notifies the player (toast, HUD radar pill, optional
+# audio chime), and places persistent minimap and world-map markers.
+[package]
+name = "encounter-radar"
+version = "0.5.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { git = "https://seed.radicle.garden/zxHwvJLY7bLvyEcEKrSHoU3uhKys.git", rev = "e85a62d867de9e5746edcaed6db9fc3126f6d991" }
+
+# The PengVIn launcher builds source mods with this profile.
+[profile.quick]
+inherits = "release"
+lto = "off"
+incremental = true
+
+[workspace]

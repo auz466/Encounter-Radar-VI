@@ -1,0 +1,922 @@
+//! Pure-logic encounter state machine: deduplication, distance/bearing calculation,
+//! blip lifecycle management, and HUD alert snapshots.
+
+use crate::natives::{BlipHandle, EntityHandle, is_valid_entity};
+
+/// How the encounter spawn was detected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalSource {
+    SonarCoords,
+    SonarEntity,
+    ForcedEvent,
+    WorldEvent,
+    ScriptInstance,
+    MiniMission,
+    ScriptArea,
+    Test,
+    TestRed,
+}
+
+impl SignalSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SonarCoords | Self::SonarEntity | Self::ScriptInstance | Self::Test => {
+                "Ambient Event"
+            }
+            Self::MiniMission
+            | Self::ForcedEvent
+            | Self::WorldEvent
+            | Self::ScriptArea
+            | Self::TestRed => "Interactive Encounter",
+        }
+    }
+
+    pub const fn is_test(self) -> bool {
+        matches!(self, Self::Test | Self::TestRed)
+    }
+
+    /// Returns `true` for script-instance-backed encounters (stabilized & instance-tracked).
+    pub const fn is_script_instance(self) -> bool {
+        matches!(self, Self::ScriptInstance | Self::MiniMission)
+    }
+
+    /// Returns `true` for mini-missions and scripted world-event areas (red map marker).
+    pub const fn is_major_event(self) -> bool {
+        matches!(
+            self,
+            Self::MiniMission
+                | Self::ForcedEvent
+                | Self::WorldEvent
+                | Self::ScriptArea
+                | Self::TestRed
+        )
+    }
+}
+
+/// A raw spawn signal captured from a watched native callback (queued for the next `tick`).
+#[derive(Clone, Copy, Debug)]
+pub struct PendingSignal {
+    pub source: SignalSource,
+    pub pos: Option<[f32; 3]>,
+    pub entity: Option<EntityHandle>,
+    pub thread_id: u32,
+    pub instance_id: u32,
+    pub script_hash: u32,
+}
+
+/// Active tracked encounter with optional persistent map blip.
+#[derive(Clone, Debug)]
+pub struct ActiveEncounter {
+    pub source: SignalSource,
+    pub pos: [f32; 3],
+    pub entity: Option<EntityHandle>,
+    pub thread_id: u32,
+    pub instance_id: u32,
+    pub blip: BlipHandle,
+    pub age_secs: f64,
+    pub last_refresh_secs: f64,
+    /// `false` while a `ScriptInstance` is still inside its stabilization window.
+    pub confirmed: bool,
+    /// `true` once the player has approached within `ARRIVAL_RADIUS_M` of the encounter.
+    pub arrived: bool,
+    /// `true` if `_DESTROY_SCRIPT_INSTANCE` or `_RECORD_SCRIPT_INSTANCE_OUTCOME` fired before
+    /// the player arrived; keeps the marker visible until the player arrives (or leaves range /
+    /// hits the fallback TTL).
+    pub teardown_pending: bool,
+    /// Remaining hand-off / post-arrival grace time (seconds) before removing the marker.
+    pub grace_remaining_secs: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CooldownSite {
+    pos: [f32; 3],
+    remaining_secs: f64,
+}
+
+/// Lightweight snapshot copied for the HUD overlay thread.
+#[derive(Clone, Debug, Default)]
+pub struct HudSnapshot {
+    pub active_count: usize,
+    pub nearest_label: &'static str,
+    pub nearest_distance_m: f32,
+    pub nearest_dir: &'static str,
+    pub pulse_secs: f32,
+}
+
+/// Runtime parameters passed to the tracker from live settings.
+#[derive(Clone, Copy, Debug)]
+pub struct TrackerConfig {
+    pub max_range_m: f32,
+    pub marker_ttl_secs: f64,
+    pub ignore_missions: bool,
+}
+
+/// Spatial deduplication radius (meters): signals within this distance merge into the same encounter.
+const DEDUP_RADIUS_M: f32 = 35.0;
+/// Spatial cooldown radius (meters) to suppress repeated re-pings at the same world site.
+const COOLDOWN_RADIUS_M: f32 = 45.0;
+/// How long (seconds) a site stays on cooldown after an encounter is confirmed or cleared.
+const SITE_COOLDOWN_SECS: f64 = 120.0;
+/// How long (seconds) a `ScriptInstance` must survive without being destroyed before alerting.
+const SCRIPT_INSTANCE_STABILIZE_SECS: f64 = 1.5;
+/// Distance (meters) within which the player is considered to have arrived at / seen the encounter.
+const ARRIVAL_RADIUS_M: f32 = 30.0;
+/// Grace period (seconds) to keep a confirmed `ScriptInstance` marker alive after
+/// `_DESTROY_SCRIPT_INSTANCE` once the player has already arrived.
+const HANDOFF_GRACE_SECS: f64 = 10.0;
+/// Short delay (seconds) before clearing a marker whose manager instance already tore down once
+/// the player arrives within `ARRIVAL_RADIUS_M`.
+const POST_ARRIVAL_CLEAR_SECS: f64 = 6.0;
+/// Maximum number of simultaneously tracked encounters.
+const MAX_ACTIVE: usize = 16;
+
+/// Result of registering a new signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngestOutcome {
+    /// Brand-new encounter added and immediately confirmed; caller should create blip + notify.
+    Added(usize),
+    /// Brand-new `ScriptInstance` queued for stabilization; do not alert until confirmed.
+    Pending(usize),
+    /// Existing encounter refreshed (same thread/instance or within dedup radius); no duplicate alert.
+    Updated(usize),
+    /// Signal ignored (too far, story mission, on site cooldown, or invalid coords).
+    Ignored,
+}
+
+#[derive(Default)]
+pub struct EncounterTracker {
+    encounters: Vec<ActiveEncounter>,
+    recent_sites: Vec<CooldownSite>,
+}
+
+impl EncounterTracker {
+    pub fn new() -> Self {
+        Self {
+            encounters: Vec::new(),
+            recent_sites: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn encounters(&self) -> &[ActiveEncounter] {
+        &self.encounters
+    }
+
+    pub fn encounters_mut(&mut self) -> &mut Vec<ActiveEncounter> {
+        &mut self.encounters
+    }
+
+    /// Ingests a resolved world-position signal, deduplicating by `instance_id`, `thread_id`, and proximity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest(
+        &mut self,
+        source: SignalSource,
+        pos: [f32; 3],
+        entity: Option<EntityHandle>,
+        thread_id: u32,
+        instance_id: u32,
+        script_hash: u32,
+        player_pos: [f32; 3],
+        cfg: TrackerConfig,
+    ) -> IngestOutcome {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return IngestOutcome::Ignored;
+        }
+        if cfg.ignore_missions
+            && !source.is_test()
+            && crate::natives::is_story_mission_script(script_hash)
+        {
+            return IngestOutcome::Ignored;
+        }
+        let dist = distance_2d(player_pos, pos);
+        if !source.is_test() && dist > cfg.max_range_m {
+            return IngestOutcome::Ignored;
+        }
+
+        // Deduplicate by instance_id first, then non-manager thread_id, then spatial proximity.
+        if let Some(idx) = self.find_matching(instance_id, thread_id, pos) {
+            let enc = &mut self.encounters[idx];
+            enc.pos = pos;
+            if entity.is_some_and(is_valid_entity) {
+                enc.entity = entity;
+            }
+            if instance_id != 0 {
+                enc.instance_id = instance_id;
+            }
+            if enc.thread_id == 0 && thread_id != 0 {
+                enc.thread_id = thread_id;
+            }
+            enc.teardown_pending = false;
+            enc.grace_remaining_secs = None;
+            enc.last_refresh_secs = enc.age_secs;
+            return IngestOutcome::Updated(idx);
+        }
+
+        // Suppress repeated re-pings at the same world site while on cooldown.
+        if !source.is_test() && self.is_site_on_cooldown(pos) {
+            return IngestOutcome::Ignored;
+        }
+
+        // Keep the list bounded by evicting the oldest entry if full.
+        if self.encounters.len() >= MAX_ACTIVE {
+            self.encounters.remove(0);
+        }
+
+        let confirmed = !source.is_script_instance();
+        let arrived = dist <= ARRIVAL_RADIUS_M;
+        self.encounters.push(ActiveEncounter {
+            source,
+            pos,
+            entity: entity.filter(|&e| is_valid_entity(e)),
+            thread_id,
+            instance_id,
+            blip: 0,
+            age_secs: 0.0,
+            last_refresh_secs: 0.0,
+            confirmed,
+            arrived,
+            teardown_pending: false,
+            grace_remaining_secs: None,
+        });
+        let idx = self.encounters.len() - 1;
+        if confirmed {
+            if !source.is_test() {
+                self.record_site_cooldown(pos);
+            }
+            IngestOutcome::Added(idx)
+        } else {
+            IngestOutcome::Pending(idx)
+        }
+    }
+
+    fn is_site_on_cooldown(&self, pos: [f32; 3]) -> bool {
+        self.recent_sites
+            .iter()
+            .any(|s| distance_2d(s.pos, pos) <= COOLDOWN_RADIUS_M)
+    }
+
+    fn record_site_cooldown(&mut self, pos: [f32; 3]) {
+        if let Some(site) = self
+            .recent_sites
+            .iter_mut()
+            .find(|s| distance_2d(s.pos, pos) <= COOLDOWN_RADIUS_M)
+        {
+            site.pos = pos;
+            site.remaining_secs = SITE_COOLDOWN_SECS;
+            return;
+        }
+        if self.recent_sites.len() >= 64 {
+            self.recent_sites.remove(0);
+        }
+        self.recent_sites.push(CooldownSite {
+            pos,
+            remaining_secs: SITE_COOLDOWN_SECS,
+        });
+    }
+
+    fn find_matching(&self, instance_id: u32, thread_id: u32, pos: [f32; 3]) -> Option<usize> {
+        if instance_id != 0
+            && let Some(idx) = self
+                .encounters
+                .iter()
+                .position(|e| e.instance_id == instance_id)
+        {
+            return Some(idx);
+        }
+        if instance_id == 0
+            && thread_id != 0
+            && let Some(idx) = self
+                .encounters
+                .iter()
+                .position(|e| e.instance_id == 0 && e.thread_id == thread_id)
+        {
+            return Some(idx);
+        }
+        self.encounters
+            .iter()
+            .position(|e| distance_2d(e.pos, pos) <= DEDUP_RADIUS_M)
+    }
+
+    /// Handles `SCRIPT::_RECORD_SCRIPT_INSTANCE_OUTCOME` for `instance_id`:
+    /// - Unconfirmed instances or confirmed encounters the player has already reached (`arrived`)
+    ///   are removed immediately.
+    /// - Confirmed encounters the player hasn't reached yet enter `teardown_pending` so the pip
+    ///   stays visible until the player arrives, leaves `despawn_range`, or hits fallback TTL.
+    pub fn remove_by_instance(&mut self, instance_id: u32) -> Vec<BlipHandle> {
+        if instance_id == 0 {
+            return Vec::new();
+        }
+        let mut blips = Vec::new();
+        self.encounters.retain_mut(|e| {
+            if e.instance_id != instance_id {
+                return true;
+            }
+            if !e.confirmed || e.arrived {
+                if e.blip != 0 {
+                    blips.push(e.blip);
+                }
+                false
+            } else {
+                e.teardown_pending = true;
+                true
+            }
+        });
+        blips
+    }
+
+    /// Handles `SCRIPT::_DESTROY_SCRIPT_INSTANCE` for `instance_id`:
+    /// - Unconfirmed (stabilizing) instances are dropped immediately.
+    /// - Confirmed encounters the player has already reached enter `HANDOFF_GRACE_SECS`.
+    /// - Confirmed encounters the player hasn't reached yet enter `teardown_pending` so the pip
+    ///   stays visible while driving to the scripted sequence.
+    pub fn on_instance_destroyed(&mut self, instance_id: u32) -> Vec<BlipHandle> {
+        if instance_id == 0 {
+            return Vec::new();
+        }
+        let mut blips = Vec::new();
+        self.encounters.retain_mut(|e| {
+            if e.instance_id != instance_id {
+                return true;
+            }
+            if !e.confirmed {
+                if e.blip != 0 {
+                    blips.push(e.blip);
+                }
+                false
+            } else if e.arrived {
+                e.grace_remaining_secs = Some(HANDOFF_GRACE_SECS);
+                true
+            } else {
+                e.teardown_pending = true;
+                true
+            }
+        });
+        blips
+    }
+
+    /// Re-binds an already-confirmed `ScriptInstance` near `pos` to `new_instance_id` and cancels
+    /// any pending hand-off grace or teardown timer. Returns `true` if a confirmed encounter was re-bound.
+    pub fn rebind_confirmed_near(&mut self, new_instance_id: u32, pos: [f32; 3]) -> bool {
+        if new_instance_id == 0 || !pos.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        if let Some(enc) = self.encounters.iter_mut().find(|e| {
+            e.confirmed
+                && e.source.is_script_instance()
+                && distance_2d(e.pos, pos) <= DEDUP_RADIUS_M
+        }) {
+            enc.instance_id = new_instance_id;
+            enc.pos = pos;
+            enc.teardown_pending = false;
+            enc.grace_remaining_secs = None;
+            enc.last_refresh_secs = enc.age_secs;
+            return true;
+        }
+        false
+    }
+
+    /// Removes non-instance encounters owned by `thread_id` (e.g. when `_CLEAR_FORCED_EVENT` fires),
+    /// returning their blip handles so the caller can remove them on the script thread.
+    pub fn remove_by_thread(&mut self, thread_id: u32) -> Vec<BlipHandle> {
+        if thread_id == 0 {
+            return Vec::new();
+        }
+        let mut blips = Vec::new();
+        self.encounters.retain(|e| {
+            if e.instance_id == 0 && e.thread_id == thread_id {
+                if e.blip != 0 {
+                    blips.push(e.blip);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        blips
+    }
+
+    /// Advances timers, promotes stabilized `ScriptInstance` encounters, and prunes expired ones.
+    ///
+    /// Returns `(stale_blips_to_remove, newly_confirmed_indices)`.
+    pub fn advance_and_prune(
+        &mut self,
+        dt: f64,
+        player_pos: [f32; 3],
+        cfg: TrackerConfig,
+        mut thread_alive: impl FnMut(u32) -> bool,
+        mut entity_pos: impl FnMut(EntityHandle) -> Option<[f32; 3]>,
+    ) -> (Vec<BlipHandle>, Vec<usize>) {
+        let dt = dt.max(0.0);
+        let mut stale_blips = Vec::new();
+        let despawn_range = (cfg.max_range_m * 1.6).max(600.0);
+
+        self.recent_sites.retain_mut(|site| {
+            site.remaining_secs -= dt;
+            site.remaining_secs > 0.0
+        });
+
+        self.encounters.retain_mut(|enc| {
+            enc.age_secs += dt;
+
+            // Refresh live position if attached to an entity.
+            if let Some(ent) = enc.entity {
+                match entity_pos(ent) {
+                    Some(p) => enc.pos = p,
+                    None => {
+                        // Entity despawned; fall back to coords or expire if thread also ended.
+                        enc.entity = None;
+                    }
+                }
+            }
+
+            let dist = distance_2d(player_pos, enc.pos);
+            if dist <= ARRIVAL_RADIUS_M {
+                enc.arrived = true;
+            }
+            if enc.teardown_pending && enc.arrived && enc.grace_remaining_secs.is_none() {
+                enc.grace_remaining_secs = Some(POST_ARRIVAL_CLEAR_SECS);
+            }
+
+            let grace_expired = if let Some(rem) = &mut enc.grace_remaining_secs {
+                *rem -= dt;
+                *rem <= 0.0
+            } else {
+                false
+            };
+
+            let has_lifecycle_tracking = !enc.teardown_pending
+                && ((enc.source.is_script_instance() && enc.instance_id != 0)
+                    || (enc.instance_id == 0 && enc.thread_id != 0));
+            let thread_ended =
+                enc.instance_id == 0 && enc.thread_id != 0 && !thread_alive(enc.thread_id);
+            let idle_secs = enc.age_secs - enc.last_refresh_secs;
+            let ttl_expired = cfg.marker_ttl_secs > 0.0
+                && !has_lifecycle_tracking
+                && idle_secs > cfg.marker_ttl_secs;
+            let too_far = !enc.source.is_test() && dist > despawn_range;
+
+            if grace_expired || thread_ended || ttl_expired || too_far {
+                if enc.blip != 0 {
+                    stale_blips.push(enc.blip);
+                }
+                false
+            } else {
+                true
+            }
+        });
+
+        let mut newly_confirmed = Vec::new();
+        let mut cooldown_positions = Vec::new();
+        for (idx, enc) in self.encounters.iter_mut().enumerate() {
+            if !enc.confirmed && enc.age_secs >= SCRIPT_INSTANCE_STABILIZE_SECS {
+                enc.confirmed = true;
+                newly_confirmed.push(idx);
+                if enc.source != SignalSource::Test {
+                    cooldown_positions.push(enc.pos);
+                }
+            }
+        }
+        for pos in cooldown_positions {
+            self.record_site_cooldown(pos);
+        }
+
+        (stale_blips, newly_confirmed)
+    }
+
+    /// Clears all encounters and site cooldowns, returning their blip handles.
+    pub fn clear_all(&mut self) -> Vec<BlipHandle> {
+        let blips = self
+            .encounters
+            .iter()
+            .filter_map(|e| (e.blip != 0).then_some(e.blip))
+            .collect();
+        self.encounters.clear();
+        self.recent_sites.clear();
+        blips
+    }
+
+    /// Returns the nearest confirmed active encounter to `player_pos`.
+    pub fn nearest(&self, player_pos: [f32; 3]) -> Option<(&ActiveEncounter, f32)> {
+        self.encounters
+            .iter()
+            .filter(|e| e.confirmed)
+            .map(|e| (e, distance_2d(player_pos, e.pos)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Builds a HUD snapshot relative to `player_pos` (confirmed encounters only).
+    pub fn hud_snapshot(&self, player_pos: [f32; 3]) -> HudSnapshot {
+        let active_count = self.encounters.iter().filter(|e| e.confirmed).count();
+        let Some((nearest, dist)) = self.nearest(player_pos) else {
+            return HudSnapshot::default();
+        };
+        HudSnapshot {
+            active_count,
+            nearest_label: nearest.source.label(),
+            nearest_distance_m: dist,
+            nearest_dir: cardinal_direction(player_pos, nearest.pos),
+            pulse_secs: nearest.age_secs as f32,
+        }
+    }
+}
+
+/// Horizontal (XY) Euclidean distance in meters.
+pub fn distance_2d(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// 8-way compass direction from `from` to `to` (+Y = North, +X = East in RAGE world space).
+pub fn cardinal_direction(from: [f32; 3], to: [f32; 3]) -> &'static str {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    if dx.abs() < 1e-3 && dy.abs() < 1e-3 {
+        return "HERE";
+    }
+    // atan2(dx, dy): 0 = North (+Y), +pi/2 = East (+X), pi = South (-Y), -pi/2 = West (-X).
+    let deg = dx.atan2(dy).to_degrees().rem_euclid(360.0);
+    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let idx = (((deg + 22.5) / 45.0).floor() as usize) % 8;
+    DIRS[idx]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_cfg() -> TrackerConfig {
+        TrackerConfig {
+            max_range_m: 450.0,
+            marker_ttl_secs: 180.0,
+            ignore_missions: true,
+        }
+    }
+
+    #[test]
+    fn cardinal_directions_match_rage_axes() {
+        let origin = [0.0, 0.0, 0.0];
+        assert_eq!(cardinal_direction(origin, [0.0, 100.0, 0.0]), "N");
+        assert_eq!(cardinal_direction(origin, [100.0, 100.0, 0.0]), "NE");
+        assert_eq!(cardinal_direction(origin, [100.0, 0.0, 0.0]), "E");
+        assert_eq!(cardinal_direction(origin, [100.0, -100.0, 0.0]), "SE");
+        assert_eq!(cardinal_direction(origin, [0.0, -100.0, 0.0]), "S");
+        assert_eq!(cardinal_direction(origin, [-100.0, -100.0, 0.0]), "SW");
+        assert_eq!(cardinal_direction(origin, [-100.0, 0.0, 0.0]), "W");
+        assert_eq!(cardinal_direction(origin, [-100.0, 100.0, 0.0]), "NW");
+    }
+
+    #[test]
+    fn deduplicates_by_thread_and_proximity() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        let r1 = tracker.ingest(
+            SignalSource::SonarCoords,
+            [100.0, 50.0, 10.0],
+            None,
+            42,
+            0,
+            0x1234,
+            player,
+            cfg,
+        );
+        assert_eq!(r1, IngestOutcome::Added(0));
+
+        // Same thread, moved slightly -> Updated
+        let r2 = tracker.ingest(
+            SignalSource::ForcedEvent,
+            [110.0, 55.0, 10.0],
+            None,
+            42,
+            0,
+            0x1234,
+            player,
+            cfg,
+        );
+        assert_eq!(r2, IngestOutcome::Updated(0));
+        assert_eq!(tracker.encounters().len(), 1);
+
+        // Different thread but within 35m -> Updated
+        let r3 = tracker.ingest(
+            SignalSource::SonarCoords,
+            [115.0, 60.0, 10.0],
+            None,
+            99,
+            0,
+            0x5678,
+            player,
+            cfg,
+        );
+        assert_eq!(r3, IngestOutcome::Updated(0));
+        assert_eq!(tracker.encounters().len(), 1);
+    }
+
+    #[test]
+    fn ignores_out_of_range_and_story_missions() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        // Out of range
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::SonarCoords,
+                [800.0, 0.0, 10.0],
+                None,
+                10,
+                0,
+                0xAAAA,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Ignored
+        );
+
+        // Story mission hash ("gone_fishing")
+        let mission_hash = crate::natives::joaat32(b"gone_fishing");
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::SonarCoords,
+                [50.0, 50.0, 10.0],
+                None,
+                11,
+                0,
+                mission_hash,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn prunes_when_thread_ends_or_ttl_expires() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ForcedEvent,
+                [80.0, 0.0, 10.0],
+                None,
+                77,
+                0,
+                0x1111,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added(0)
+        );
+        tracker.encounters_mut()[0].blip = 9001;
+
+        let (removed, confirmed) = tracker.advance_and_prune(1.0, player, cfg, |_| false, |_| None);
+        assert_eq!(removed, vec![9001]);
+        assert!(confirmed.is_empty());
+        assert!(tracker.encounters().is_empty());
+    }
+
+    #[test]
+    fn instance_removal_only_clears_matching_instance() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        // ScriptInstance starts pending until it survives the stabilization window.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [60.0, 0.0, 10.0],
+                None,
+                6,
+                0x2c03,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Pending(0)
+        );
+        assert!(tracker.nearest(player).is_none());
+
+        // Advance past stabilization window -> confirmed.
+        let (stale, confirmed) = tracker.advance_and_prune(2.0, player, cfg, |_| true, |_| None);
+        assert!(stale.is_empty());
+        assert_eq!(confirmed, vec![0]);
+        assert!(tracker.nearest(player).is_some());
+        tracker.encounters_mut()[0].blip = 79365;
+
+        // Destroying a different candidate on the same manager thread (6) must NOT remove 0x2c03.
+        assert!(tracker.remove_by_instance(0x2c02).is_empty());
+        assert_eq!(tracker.encounters().len(), 1);
+
+        // Once the player arrives near the encounter, outcome removes it immediately.
+        let _ = tracker.advance_and_prune(0.5, [55.0, 0.0, 10.0], cfg, |_| true, |_| None);
+        assert_eq!(tracker.remove_by_instance(0x2c03), vec![79365]);
+        assert!(tracker.encounters().is_empty());
+
+        // Re-spawning at the same site while on cooldown is ignored.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [62.0, 1.0, 10.0],
+                None,
+                6,
+                0x2c04,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn transient_script_instance_destroyed_before_stabilizing_never_confirms() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [100.0, 0.0, 10.0],
+                None,
+                6,
+                0x202,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Pending(0)
+        );
+        let (_, confirmed) = tracker.advance_and_prune(0.5, player, cfg, |_| true, |_| None);
+        assert!(confirmed.is_empty());
+        assert!(tracker.on_instance_destroyed(0x202).is_empty());
+        assert!(tracker.encounters().is_empty());
+    }
+
+    #[test]
+    fn confirmed_instance_survives_handoff_and_rebinds() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+        let site = [300.0, 0.0, 10.0];
+
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                site,
+                None,
+                6,
+                0x2602,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Pending(0)
+        );
+        let (_, confirmed) = tracker.advance_and_prune(2.0, player, cfg, |_| true, |_| None);
+        assert_eq!(confirmed, vec![0]);
+        tracker.encounters_mut()[0].blip = 79617;
+
+        // Destroy during approach (player far away) -> teardown_pending, marker stays alive.
+        assert!(tracker.on_instance_destroyed(0x2602).is_empty());
+        assert_eq!(tracker.encounters().len(), 1);
+        assert!(tracker.encounters()[0].teardown_pending);
+
+        // Game retries at same site with new instance_id -> re-binds & clears teardown_pending.
+        assert!(tracker.rebind_confirmed_near(0x2303, site));
+        assert_eq!(tracker.encounters()[0].instance_id, 0x2303);
+        assert!(!tracker.encounters()[0].teardown_pending);
+        assert!(tracker.encounters()[0].grace_remaining_secs.is_none());
+
+        // Advancing 15s does NOT expire it since teardown_pending was cleared.
+        let (stale, _) = tracker.advance_and_prune(15.0, player, cfg, |_| true, |_| None);
+        assert!(stale.is_empty());
+        assert_eq!(tracker.encounters().len(), 1);
+
+        // Once the player arrives near the site, outcome for 0x2303 removes it immediately.
+        let _ = tracker.advance_and_prune(0.5, [290.0, 0.0, 10.0], cfg, |_| true, |_| None);
+        assert_eq!(tracker.remove_by_instance(0x2303), vec![79617]);
+        assert!(tracker.encounters().is_empty());
+    }
+
+    #[test]
+    fn confirmed_instance_waits_for_arrival_after_teardown_then_clears() {
+        let mut tracker = EncounterTracker::new();
+        let player_far = [0.0, 0.0, 10.0];
+        let site = [200.0, 0.0, 10.0];
+        let player_arrived = [190.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                site,
+                None,
+                6,
+                0x2401,
+                0x5b5eeffe,
+                player_far,
+                cfg,
+            ),
+            IngestOutcome::Pending(0)
+        );
+        let _ = tracker.advance_and_prune(2.0, player_far, cfg, |_| true, |_| None);
+        tracker.encounters_mut()[0].blip = 79362;
+
+        // Destroyed while player is still 200m away -> stays alive while driving over.
+        assert!(tracker.on_instance_destroyed(0x2401).is_empty());
+        let (stale1, _) = tracker.advance_and_prune(30.0, player_far, cfg, |_| true, |_| None);
+        assert!(stale1.is_empty());
+        assert_eq!(tracker.encounters().len(), 1);
+
+        // Player arrives within 30m -> starts short post-arrival clear timer.
+        let (stale2, _) = tracker.advance_and_prune(2.0, player_arrived, cfg, |_| true, |_| None);
+        assert!(stale2.is_empty());
+        let (stale3, _) = tracker.advance_and_prune(5.0, player_arrived, cfg, |_| true, |_| None);
+        assert_eq!(stale3, vec![79362]);
+        assert!(tracker.encounters().is_empty());
+    }
+
+    #[test]
+    fn tracked_encounters_do_not_expire_on_fallback_ttl() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        // Tracked ScriptInstance
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [100.0, 0.0, 10.0],
+                None,
+                6,
+                0x2602,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Pending(0)
+        );
+        // Untracked ScriptArea (thread_id=0)
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptArea,
+                [200.0, 0.0, 10.0],
+                None,
+                0,
+                0xf97f62c9,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added(1)
+        );
+        tracker.encounters_mut()[0].blip = 1001;
+        tracker.encounters_mut()[1].blip = 1002;
+
+        // Advance well past marker_ttl_secs (180s): ScriptArea expires, ScriptInstance stays.
+        let (stale, confirmed) = tracker.advance_and_prune(250.0, player, cfg, |_| true, |_| None);
+        assert_eq!(stale, vec![1002]);
+        assert_eq!(confirmed, vec![0]);
+        assert_eq!(tracker.encounters().len(), 1);
+        assert_eq!(tracker.encounters()[0].instance_id, 0x2602);
+    }
+
+    #[test]
+    fn marker_ttl_zero_disables_timeout_but_still_despawns_out_of_range() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let mut cfg = default_cfg();
+        cfg.marker_ttl_secs = 0.0;
+
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptArea,
+                [200.0, 0.0, 10.0],
+                None,
+                0,
+                0xf97f62c9,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added(0)
+        );
+        tracker.encounters_mut()[0].blip = 2002;
+
+        // Even after a very long time in range, TTL=0 does not expire the marker.
+        let (stale1, _) = tracker.advance_and_prune(10_000.0, player, cfg, |_| true, |_| None);
+        assert!(stale1.is_empty());
+        assert_eq!(tracker.encounters().len(), 1);
+
+        // Moving past despawn_range still despawns the marker.
+        let far_player = [2_000.0, 0.0, 10.0];
+        let (stale2, _) = tracker.advance_and_prune(1.0, far_player, cfg, |_| true, |_| None);
+        assert_eq!(stale2, vec![2002]);
+        assert!(tracker.encounters().is_empty());
+    }
+}
