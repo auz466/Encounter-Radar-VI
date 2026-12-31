@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use pengvin_mod::detours::{DetourDesc, DetoursApi, HOOK_OK};
 use pengvin_mod::{Host, LogLevel};
 
-use crate::natives::BLIP_STYLE_OBJECTIVE;
+use crate::natives::{BLIP_STYLE_OBJECTIVE, TITLE_BUILD_IMAGE_SIZE, TITLE_BUILD_TIMESTAMP};
 
 /// Custom blip style hash for Ambient Events (white dot on minimap + world map).
 pub const STYLE_AMBIENT_WHITE: u32 = 0x4552_5301;
@@ -338,6 +338,16 @@ impl BlipHooks {
     /// `register()`). Returns `true` if custom styles or labels newly became ready.
     pub fn ensure_installed(&self, host: &Host) -> bool {
         if self.attempted.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+
+        if host.title_timestamp() != TITLE_BUILD_TIMESTAMP
+            || host.title_image_size() != TITLE_BUILD_IMAGE_SIZE
+        {
+            host.log(
+                LogLevel::Warn,
+                "custom blip styles/labels skipped: unsupported title build (expected 1.0.2.1)",
+            );
             return false;
         }
 

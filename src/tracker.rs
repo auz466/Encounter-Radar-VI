@@ -54,6 +54,7 @@ pub struct PendingSignal {
     pub entity: Option<EntityHandle>,
     pub thread_id: u32,
     pub instance_id: u32,
+    pub area_id: u32,
     pub script_hash: u32,
 }
 
@@ -65,6 +66,7 @@ pub struct ActiveEncounter {
     pub entity: Option<EntityHandle>,
     pub thread_id: u32,
     pub instance_id: u32,
+    pub area_id: u32,
     pub blip: BlipHandle,
     pub age_secs: f64,
     pub last_refresh_secs: f64,
@@ -166,7 +168,8 @@ impl EncounterTracker {
         &mut self.encounters
     }
 
-    /// Ingests a resolved world-position signal, deduplicating by `instance_id`, `thread_id`, and proximity.
+    /// Ingests a resolved world-position signal, deduplicating by `instance_id`, `area_id`,
+    /// `thread_id`, and proximity.
     #[allow(clippy::too_many_arguments)]
     pub fn ingest(
         &mut self,
@@ -175,11 +178,14 @@ impl EncounterTracker {
         entity: Option<EntityHandle>,
         thread_id: u32,
         instance_id: u32,
+        area_id: u32,
         script_hash: u32,
         player_pos: [f32; 3],
         cfg: TrackerConfig,
     ) -> IngestOutcome {
-        if !pos.iter().all(|v| v.is_finite()) || instance_id == u32::MAX {
+        if !pos.iter().all(|v| v.is_finite())
+            || (source.is_script_instance() && instance_id == u32::MAX)
+        {
             return IngestOutcome::Ignored;
         }
         if cfg.ignore_missions
@@ -193,23 +199,52 @@ impl EncounterTracker {
             return IngestOutcome::Ignored;
         }
 
-        // Deduplicate by instance_id first, then non-manager thread_id, then spatial proximity.
-        if let Some(idx) = self.find_matching(instance_id, thread_id, pos) {
+        let script_instance_id = if source.is_script_instance() {
+            instance_id
+        } else {
+            0
+        };
+        let script_area_id = if source == SignalSource::ScriptArea {
+            area_id
+        } else {
+            0
+        };
+
+        // Deduplicate by script instance_id, area_id, non-manager thread_id, then spatial proximity.
+        if let Some(idx) = self.find_matching(script_instance_id, script_area_id, thread_id, pos) {
             let enc = &mut self.encounters[idx];
-            let moved = distance_2d(enc.pos, pos) > 1.0 || (enc.pos[2] - pos[2]).abs() > 1.0;
-            enc.pos = pos;
-            if entity.is_some_and(is_valid_entity) {
-                enc.entity = entity;
+            let is_confirmed_instance_replacement =
+                source.is_script_instance() && enc.source.is_script_instance() && enc.confirmed;
+
+            if source.is_script_instance()
+                && script_instance_id != 0
+                && enc.source.is_script_instance()
+            {
+                enc.instance_id = script_instance_id;
             }
-            if instance_id != 0 {
-                enc.instance_id = instance_id;
+            if script_area_id != 0 && enc.area_id == 0 {
+                enc.area_id = script_area_id;
             }
-            if enc.thread_id == 0 && thread_id != 0 {
+            if !enc.source.is_script_instance() && enc.thread_id == 0 && thread_id != 0 {
                 enc.thread_id = thread_id;
             }
-            enc.teardown_pending = false;
-            enc.grace_remaining_secs = None;
-            enc.last_refresh_secs = enc.age_secs;
+
+            if is_confirmed_instance_replacement {
+                enc.teardown_pending = false;
+                enc.grace_remaining_secs = None;
+            }
+
+            let moved = if !enc.teardown_pending && enc.grace_remaining_secs.is_none() {
+                let moved = distance_2d(enc.pos, pos) > 1.0 || (enc.pos[2] - pos[2]).abs() > 1.0;
+                enc.pos = pos;
+                if entity.is_some_and(is_valid_entity) {
+                    enc.entity = entity;
+                }
+                enc.last_refresh_secs = enc.age_secs;
+                moved
+            } else {
+                false
+            };
             return IngestOutcome::Updated { idx, moved };
         }
 
@@ -234,7 +269,8 @@ impl EncounterTracker {
             pos,
             entity: entity.filter(|&e| is_valid_entity(e)),
             thread_id,
-            instance_id,
+            instance_id: script_instance_id,
+            area_id: script_area_id,
             blip: 0,
             age_secs: 0.0,
             last_refresh_secs: 0.0,
@@ -279,21 +315,31 @@ impl EncounterTracker {
         });
     }
 
-    fn find_matching(&self, instance_id: u32, thread_id: u32, pos: [f32; 3]) -> Option<usize> {
+    fn find_matching(
+        &self,
+        instance_id: u32,
+        area_id: u32,
+        thread_id: u32,
+        pos: [f32; 3],
+    ) -> Option<usize> {
         if instance_id != 0
             && let Some(idx) = self
                 .encounters
                 .iter()
-                .position(|e| e.instance_id == instance_id)
+                .position(|e| e.source.is_script_instance() && e.instance_id == instance_id)
+        {
+            return Some(idx);
+        }
+        if area_id != 0
+            && let Some(idx) = self.encounters.iter().position(|e| e.area_id == area_id)
         {
             return Some(idx);
         }
         if instance_id == 0
             && thread_id != 0
-            && let Some(idx) = self
-                .encounters
-                .iter()
-                .position(|e| e.instance_id == 0 && e.thread_id == thread_id)
+            && let Some(idx) = self.encounters.iter().position(|e| {
+                !e.source.is_script_instance() && e.instance_id == 0 && e.thread_id == thread_id
+            })
         {
             return Some(idx);
         }
@@ -313,7 +359,7 @@ impl EncounterTracker {
         }
         let mut blips = Vec::new();
         self.encounters.retain_mut(|e| {
-            if e.instance_id != instance_id {
+            if !e.source.is_script_instance() || e.instance_id != instance_id {
                 return true;
             }
             if !e.confirmed || e.arrived {
@@ -340,7 +386,7 @@ impl EncounterTracker {
         }
         let mut blips = Vec::new();
         self.encounters.retain_mut(|e| {
-            if e.instance_id != instance_id {
+            if !e.source.is_script_instance() || e.instance_id != instance_id {
                 return true;
             }
             if !e.confirmed {
@@ -395,7 +441,7 @@ impl EncounterTracker {
         }
         let mut blips = Vec::new();
         self.encounters.retain(|e| {
-            if e.instance_id == 0 && e.thread_id == thread_id {
+            if !e.source.is_script_instance() && e.instance_id == 0 && e.thread_id == thread_id {
                 if e.blip != 0 {
                     blips.push(e.blip);
                 }
@@ -458,9 +504,10 @@ impl EncounterTracker {
 
             let has_lifecycle_tracking = !enc.teardown_pending
                 && ((enc.source.is_script_instance() && enc.instance_id != 0)
-                    || (enc.instance_id == 0 && enc.thread_id != 0));
-            let thread_ended =
-                enc.instance_id == 0 && enc.thread_id != 0 && !thread_alive(enc.thread_id);
+                    || (!enc.source.is_script_instance() && enc.thread_id != 0));
+            let thread_ended = !enc.source.is_script_instance()
+                && enc.thread_id != 0
+                && !thread_alive(enc.thread_id);
             let idle_secs = enc.age_secs - enc.last_refresh_secs;
             let ttl_expired = cfg.marker_ttl_secs > 0.0
                 && !has_lifecycle_tracking
@@ -590,6 +637,7 @@ mod tests {
             None,
             42,
             0,
+            0,
             0x1234,
             player,
             cfg,
@@ -608,6 +656,7 @@ mod tests {
             [110.0, 55.0, 10.0],
             None,
             42,
+            0,
             0,
             0x1234,
             player,
@@ -628,6 +677,7 @@ mod tests {
             [115.0, 60.0, 10.0],
             None,
             99,
+            0,
             0,
             0x5678,
             player,
@@ -657,6 +707,7 @@ mod tests {
                 None,
                 10,
                 0,
+                0,
                 0xAAAA,
                 player,
                 cfg,
@@ -672,6 +723,7 @@ mod tests {
                 [50.0, 50.0, 10.0],
                 None,
                 11,
+                0,
                 0,
                 mission_hash,
                 player,
@@ -693,6 +745,7 @@ mod tests {
                 [80.0, 0.0, 10.0],
                 None,
                 77,
+                0,
                 0,
                 0x1111,
                 player,
@@ -725,6 +778,7 @@ mod tests {
                 None,
                 6,
                 0x2c03,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -760,6 +814,7 @@ mod tests {
                 None,
                 6,
                 0x2c04,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -781,6 +836,7 @@ mod tests {
                 None,
                 6,
                 0x202,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -810,6 +866,7 @@ mod tests {
                 None,
                 6,
                 0x2602,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -863,6 +920,7 @@ mod tests {
                 None,
                 6,
                 0x2401,
+                0,
                 0x5b5eeffe,
                 player_far,
                 cfg,
@@ -903,6 +961,7 @@ mod tests {
                 None,
                 6,
                 0x2602,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -912,12 +971,13 @@ mod tests {
                 evicted_blip: None,
             }
         );
-        // Untracked ScriptArea (thread_id=0)
+        // Untracked ScriptArea (thread_id=0, area_id=0xf97f62c9)
         assert_eq!(
             tracker.ingest(
                 SignalSource::ScriptArea,
                 [200.0, 0.0, 10.0],
                 None,
+                0,
                 0,
                 0xf97f62c9,
                 0x5b5eeffe,
@@ -952,6 +1012,7 @@ mod tests {
                 SignalSource::ScriptArea,
                 [200.0, 0.0, 10.0],
                 None,
+                0,
                 0,
                 0xf97f62c9,
                 0x5b5eeffe,
@@ -992,6 +1053,7 @@ mod tests {
                 None,
                 100 + i as u32,
                 0,
+                0,
                 0x1111,
                 player,
                 cfg,
@@ -1012,6 +1074,7 @@ mod tests {
             [3_000.0, 0.0, 10.0],
             None,
             999,
+            0,
             0,
             0x1111,
             player,
@@ -1042,6 +1105,7 @@ mod tests {
                 None,
                 6,
                 0x4101,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1062,6 +1126,7 @@ mod tests {
                 None,
                 6,
                 0x4102,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1094,6 +1159,7 @@ mod tests {
                 None,
                 6,
                 0x5001,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1116,6 +1182,7 @@ mod tests {
                 None,
                 6,
                 u32::MAX,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1131,5 +1198,177 @@ mod tests {
         );
         assert_eq!(tracker.encounters()[0].instance_id, 0x5002);
         assert_eq!(tracker.encounters()[0].pos, moved_site);
+    }
+
+    #[test]
+    fn script_area_spatial_match_does_not_clobber_script_instance_id() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        // Pending ScriptInstance starts stabilizing.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [120.0, 0.0, 10.0],
+                None,
+                6,
+                0x6001,
+                0,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+
+        // Nearby ScriptArea signal within 35m must NOT overwrite `instance_id`.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptArea,
+                [130.0, 0.0, 10.0],
+                None,
+                0,
+                0,
+                0xDEAD_BEEF,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Updated {
+                idx: 0,
+                moved: true,
+            }
+        );
+        assert_eq!(tracker.encounters()[0].instance_id, 0x6001);
+        assert_eq!(tracker.encounters()[0].area_id, 0xDEAD_BEEF);
+
+        // Destroying the original script instance still matches and drops it before confirmation.
+        assert!(tracker.on_instance_destroyed(0x6001).is_empty());
+        assert!(tracker.encounters().is_empty());
+
+        let (stale, confirmed) = tracker.advance_and_prune(3.0, player, cfg, |_| true, |_| None);
+        assert!(stale.is_empty());
+        assert!(confirmed.is_empty());
+    }
+
+    #[test]
+    fn unrelated_spatial_match_preserves_teardown_and_grace_timers() {
+        let mut tracker = EncounterTracker::new();
+        let player_far = [0.0, 0.0, 10.0];
+        let site = [200.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        // Case 1: `teardown_pending` is preserved when unrelated signals match spatially.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::MiniMission,
+                site,
+                None,
+                6,
+                0x6002,
+                0,
+                0x5b5eeffe,
+                player_far,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        let (_, confirmed) = tracker.advance_and_prune(2.0, player_far, cfg, |_| true, |_| None);
+        assert_eq!(confirmed, vec![0]);
+        tracker.encounters_mut()[0].blip = 7001;
+
+        assert!(tracker.on_instance_destroyed(0x6002).is_empty());
+        assert!(tracker.encounters()[0].teardown_pending);
+
+        for (src, area_id) in [
+            (SignalSource::ScriptArea, 0xCAFE_BABE),
+            (SignalSource::SonarCoords, 0),
+            (SignalSource::ForcedEvent, 0),
+            (SignalSource::Test, 0),
+        ] {
+            assert_eq!(
+                tracker.ingest(
+                    src,
+                    [205.0, 0.0, 10.0],
+                    None,
+                    99,
+                    0,
+                    area_id,
+                    0x1234,
+                    player_far,
+                    cfg,
+                ),
+                IngestOutcome::Updated {
+                    idx: 0,
+                    moved: false,
+                }
+            );
+            assert_eq!(tracker.encounters()[0].instance_id, 0x6002);
+            assert!(tracker.encounters()[0].teardown_pending);
+        }
+
+        // Fallback TTL still expires the tearing-down encounter.
+        let (stale, _) = tracker.advance_and_prune(200.0, player_far, cfg, |_| true, |_| None);
+        assert_eq!(stale, vec![7001]);
+        assert!(tracker.encounters().is_empty());
+
+        // Case 2: active `grace_remaining_secs` is preserved on unrelated spatial match.
+        let player_near = [190.0, 0.0, 10.0];
+        let site2 = [210.0, 0.0, 10.0];
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                site2,
+                None,
+                6,
+                0x6003,
+                0,
+                0x5b5eeffe,
+                player_near,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        let (_, confirmed) = tracker.advance_and_prune(2.0, player_near, cfg, |_| true, |_| None);
+        assert_eq!(confirmed, vec![0]);
+        tracker.encounters_mut()[0].blip = 7002;
+
+        // Player already arrived -> destroy enters HANDOFF_GRACE_SECS.
+        assert!(tracker.on_instance_destroyed(0x6003).is_empty());
+        assert!(tracker.encounters()[0].grace_remaining_secs.is_some());
+
+        // Unrelated sonar ping within 35m must NOT cancel grace timer.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::SonarCoords,
+                [215.0, 0.0, 10.0],
+                None,
+                88,
+                0,
+                0,
+                0x1234,
+                player_near,
+                cfg,
+            ),
+            IngestOutcome::Updated {
+                idx: 0,
+                moved: false,
+            }
+        );
+        assert!(tracker.encounters()[0].grace_remaining_secs.is_some());
+
+        let (stale, _) = tracker.advance_and_prune(12.0, player_near, cfg, |_| true, |_| None);
+        assert_eq!(stale, vec![7002]);
+        assert!(tracker.encounters().is_empty());
     }
 }

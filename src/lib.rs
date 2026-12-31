@@ -42,8 +42,9 @@ use crate::tracker::{
 };
 use crate::watcher::{
     current_caller_thread, extract_coord_native_pos, extract_coords_with_memory,
-    extract_entity_from_args, install_watches, is_plausible_world_pos, preview_struct_words,
-    read_compass_group_states, read_u32, remove_watches, watched_native_return_cells,
+    extract_entity_from_args, extract_forced_event_pos, install_watches, is_plausible_world_pos,
+    preview_struct_words, read_compass_group_states, read_u32, remove_watches,
+    watched_native_return_cells,
 };
 
 /// How often (in script frames) we poll active encounter lifecycles and refresh HUD distance.
@@ -68,6 +69,54 @@ enum QueuedEvent {
     InstanceDestroyed(u32),
     InstanceOutcome(u32),
     ThreadClear(u32),
+}
+
+/// Enqueues a watched-native event into `queue`, preserving exact chronological ordering while
+/// guaranteeing teardown events (`InstanceDestroyed`, `InstanceOutcome`, `ThreadClear`) are never
+/// silently dropped under burst overflow.
+fn push_queued_event(queue: &mut Vec<QueuedEvent>, ev: QueuedEvent) {
+    match ev {
+        QueuedEvent::Signal(_) => {
+            if queue.len() < MAX_QUEUED_EVENTS {
+                queue.push(ev);
+            }
+        }
+        QueuedEvent::InstanceDestroyed(iid) | QueuedEvent::InstanceOutcome(iid) => {
+            // Cancel any matching queued init signal for this instance so it cannot confirm.
+            queue.retain(|e| {
+                !matches!(
+                    e,
+                    QueuedEvent::Signal(sig)
+                        if sig.source.is_script_instance() && sig.instance_id == iid
+                )
+            });
+            if queue.len() >= MAX_QUEUED_EVENTS
+                && let Some(pos) = queue
+                    .iter()
+                    .position(|e| matches!(e, QueuedEvent::Signal(_)))
+            {
+                queue.remove(pos);
+            }
+            queue.push(ev);
+        }
+        QueuedEvent::ThreadClear(tid) => {
+            queue.retain(|e| {
+                !matches!(
+                    e,
+                    QueuedEvent::Signal(sig)
+                        if !sig.source.is_script_instance() && sig.thread_id == tid
+                )
+            });
+            if queue.len() >= MAX_QUEUED_EVENTS
+                && let Some(pos) = queue
+                    .iter()
+                    .position(|e| matches!(e, QueuedEvent::Signal(_)))
+            {
+                queue.remove(pos);
+            }
+            queue.push(ev);
+        }
+    }
 }
 
 struct EncounterRadar {
@@ -165,10 +214,8 @@ impl EncounterRadar {
     }
 
     fn push_event(&self, ev: QueuedEvent) {
-        if let Ok(mut queue) = self.pending_events.lock()
-            && queue.len() < MAX_QUEUED_EVENTS
-        {
-            queue.push(ev);
+        if let Ok(mut queue) = self.pending_events.lock() {
+            push_queued_event(&mut queue, ev);
         }
     }
 
@@ -513,6 +560,7 @@ impl EncounterRadar {
                     entity: None,
                     thread_id: caller.thread_id,
                     instance_id,
+                    area_id: 0,
                     script_hash: caller.script_hash,
                 }));
             }
@@ -562,9 +610,11 @@ impl EncounterRadar {
                     source: SignalSource::ScriptArea,
                     pos: Some(p),
                     entity: None,
-                    // Manager thread is shared across world events; key by `area_id`.
+                    // Manager thread is shared across world events; key by `area_id` separately
+                    // from script `instance_id` so area pings cannot clobber script instances.
                     thread_id: 0,
-                    instance_id: area_id,
+                    instance_id: 0,
+                    area_id,
                     script_hash: caller.script_hash,
                 }));
             }
@@ -620,8 +670,7 @@ impl EncounterRadar {
             }
             H_ADD_FORCED_EVENT_AT_COORDS => (
                 SignalSource::ForcedEvent,
-                extract_coord_native_pos(args)
-                    .or_else(|| extract_coords_with_memory(&memory, args, player_pos, max_range)),
+                extract_forced_event_pos(args),
                 None,
             ),
             H_UPDATE_SCRIPT_INSTANCE_POSITION => {
@@ -671,6 +720,7 @@ impl EncounterRadar {
             entity,
             thread_id: caller.thread_id,
             instance_id: 0,
+            area_id: 0,
             script_hash: caller.script_hash,
         }));
     }
@@ -941,7 +991,12 @@ impl NativeMod for EncounterRadar {
         // completed `register()`), so our links sit at the head of PengVIn's detour chains.
         self.blip_hooks.ensure_installed(&self.host);
 
+        let natives = self.host.natives();
+
         if !player_ready {
+            self.want_waypoint.store(false, Ordering::Release);
+            self.want_clear.store(false, Ordering::Release);
+            self.want_test.store(false, Ordering::Release);
             if let Ok(mut evs) = self.pending_events.lock() {
                 evs.clear();
             }
@@ -954,9 +1009,17 @@ impl NativeMod for EncounterRadar {
             if let Ok(mut map) = self.area_positions.lock() {
                 map.clear();
             }
+            if let Ok(mut cached) = self.player_pos.lock() {
+                *cached = None;
+            }
             if let Ok(mut tracker) = self.tracker.lock() {
-                // Drop stale session state without calling `remove_blip` on handles from a prior save.
-                let _ = tracker.clear_all();
+                // Remove any blips that still exist (e.g. transient character switch / transition)
+                // while safely skipping handles invalidated by a save reload.
+                for blip in tracker.clear_all() {
+                    if unsafe { does_blip_exist(&natives, blip) } {
+                        unsafe { remove_blip(&natives, blip) };
+                    }
+                }
             }
             if let Ok(mut hud) = self.hud.lock() {
                 *hud = HudSnapshot::default();
@@ -966,8 +1029,6 @@ impl NativeMod for EncounterRadar {
             }
             return;
         }
-
-        let natives = self.host.natives();
 
         // 0. Reconcile `enabled` setting transitions: when disabled, clear pending/active
         //    encounters, remove their blips, and suppress hotkeys and polling promotions.
@@ -1076,6 +1137,7 @@ impl NativeMod for EncounterRadar {
                     entity: None,
                     thread_id: 0,
                     instance_id: 0,
+                    area_id: 0,
                     script_hash: 0,
                 }));
             }
@@ -1149,6 +1211,7 @@ impl NativeMod for EncounterRadar {
                             sig.entity,
                             sig.thread_id,
                             sig.instance_id,
+                            sig.area_id,
                             sig.script_hash,
                             player_pos,
                             cfg,
@@ -1488,3 +1551,95 @@ unsafe extern "C" fn on_test_action(user: usize, _: ActionId) {
 }
 
 declare_mod!(EncounterRadar);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_signal(source: SignalSource, thread_id: u32, instance_id: u32) -> PendingSignal {
+        PendingSignal {
+            source,
+            pos: Some([100.0, 50.0, 10.0]),
+            entity: None,
+            thread_id,
+            instance_id,
+            area_id: 0,
+            script_hash: 0x1234,
+        }
+    }
+
+    #[test]
+    fn queue_overflow_never_drops_teardowns_and_cancels_queued_init() {
+        let mut queue = Vec::new();
+
+        // Queue a ScriptInstance init, then fill the rest of the queue with unrelated signals.
+        push_queued_event(
+            &mut queue,
+            QueuedEvent::Signal(dummy_signal(SignalSource::ScriptInstance, 6, 0x7001)),
+        );
+        for i in 1..MAX_QUEUED_EVENTS {
+            push_queued_event(
+                &mut queue,
+                QueuedEvent::Signal(dummy_signal(SignalSource::SonarCoords, i as u32, 0)),
+            );
+        }
+        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+
+        // Extra Signal beyond capacity is dropped.
+        push_queued_event(
+            &mut queue,
+            QueuedEvent::Signal(dummy_signal(SignalSource::SonarCoords, 999, 0)),
+        );
+        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+
+        // Teardown for 0x7001 cancels the queued init signal and is retained.
+        push_queued_event(&mut queue, QueuedEvent::InstanceDestroyed(0x7001));
+        assert!(!queue.iter().any(|e| matches!(
+            e,
+            QueuedEvent::Signal(s) if s.source.is_script_instance() && s.instance_id == 0x7001
+        )));
+        assert!(
+            queue
+                .iter()
+                .any(|e| matches!(e, QueuedEvent::InstanceDestroyed(0x7001)))
+        );
+
+        // Teardown for an already-active instance (not in queue) evicts oldest signal and is retained.
+        push_queued_event(&mut queue, QueuedEvent::InstanceOutcome(0x8888));
+        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+        assert!(
+            queue
+                .iter()
+                .any(|e| matches!(e, QueuedEvent::InstanceOutcome(0x8888)))
+        );
+
+        // ThreadClear cancels queued non-instance signals for that thread and is retained.
+        push_queued_event(&mut queue, QueuedEvent::ThreadClear(5));
+        assert!(!queue.iter().any(|e| matches!(
+            e,
+            QueuedEvent::Signal(s) if !s.source.is_script_instance() && s.thread_id == 5
+        )));
+        assert!(
+            queue
+                .iter()
+                .any(|e| matches!(e, QueuedEvent::ThreadClear(5)))
+        );
+    }
+
+    #[test]
+    fn queue_retains_teardowns_even_when_all_slots_are_teardowns() {
+        let mut queue = Vec::new();
+        for i in 1..=(MAX_QUEUED_EVENTS as u32) {
+            push_queued_event(&mut queue, QueuedEvent::InstanceDestroyed(i));
+        }
+        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+
+        push_queued_event(&mut queue, QueuedEvent::InstanceOutcome(0xBEEF));
+        assert_eq!(queue.len(), MAX_QUEUED_EVENTS + 1);
+        assert!(
+            queue
+                .iter()
+                .any(|e| matches!(e, QueuedEvent::InstanceOutcome(0xBEEF)))
+        );
+    }
+}

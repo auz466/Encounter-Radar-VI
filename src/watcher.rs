@@ -266,12 +266,18 @@ pub fn extract_packed_vec3_at(args: &[u64], offset: usize) -> Option<[f32; 3]> {
     is_plausible_world_pos(pos).then_some(pos)
 }
 
-/// Extracts world coordinates for `MISC::_ADD_FORCED_EVENT_AT_COORDS` or `HUD::TRIGGER_SONAR_BLIP`,
-/// preferring the verified packed `Vec3` argument slots before falling back to generic scanning.
+/// Extracts world coordinates for `HUD::TRIGGER_SONAR_BLIP`, preferring the verified packed
+/// `Vec3` argument slots before falling back to generic scanning.
 pub fn extract_coord_native_pos(args: &[u64]) -> Option<[f32; 3]> {
     extract_packed_vec3_at(args, 1)
         .or_else(|| extract_packed_vec3_at(args, 0))
         .or_else(|| extract_coords_from_args(args))
+}
+
+/// Extracts world coordinates for `MISC::_ADD_FORCED_EVENT_AT_COORDS` (11 args in build 1.0.2.1),
+/// which passes its packed `Vec3` in cells `3..5`.
+pub fn extract_forced_event_pos(args: &[u64]) -> Option<[f32; 3]> {
+    extract_packed_vec3_at(args, 3)
 }
 
 /// Verified return-value cell count for each watched native in title build 1.0.2.1.
@@ -410,5 +416,26 @@ mod tests {
     fn rejects_zero_or_integer_garbage() {
         let args = [0u64, 1u64, 2u64, 3u64];
         assert_eq!(extract_coords_from_args(&args), None);
+    }
+
+    #[test]
+    fn extracts_forced_event_pos_from_cells_3_to_5() {
+        let decoy = pack_vec3([100.0_f32, 200.0_f32, 15.0_f32]);
+        let actual = [1450.25_f32, -912.5_f32, 28.0_f32];
+        let packed = pack_vec3(actual);
+        let args = [
+            0xABCD_1234_u64,
+            decoy[0],
+            decoy[1],
+            packed[0],
+            packed[1],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        assert_eq!(extract_forced_event_pos(&args), Some(actual));
     }
 }
