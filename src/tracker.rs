@@ -55,6 +55,7 @@ pub struct PendingSignal {
     pub thread_id: u32,
     pub instance_id: u32,
     pub area_id: u32,
+    pub forced_event_key: u64,
     pub script_hash: u32,
 }
 
@@ -67,6 +68,7 @@ pub struct ActiveEncounter {
     pub thread_id: u32,
     pub instance_id: u32,
     pub area_id: u32,
+    pub forced_event_key: u64,
     pub blip: BlipHandle,
     pub age_secs: f64,
     pub last_refresh_secs: f64,
@@ -169,7 +171,7 @@ impl EncounterTracker {
     }
 
     /// Ingests a resolved world-position signal, deduplicating by `instance_id`, `area_id`,
-    /// `thread_id`, and proximity.
+    /// `forced_event_key`, `thread_id`, and proximity.
     #[allow(clippy::too_many_arguments)]
     pub fn ingest(
         &mut self,
@@ -179,6 +181,7 @@ impl EncounterTracker {
         thread_id: u32,
         instance_id: u32,
         area_id: u32,
+        forced_event_key: u64,
         script_hash: u32,
         player_pos: [f32; 3],
         cfg: TrackerConfig,
@@ -209,9 +212,21 @@ impl EncounterTracker {
         } else {
             0
         };
+        let forced_key = if source == SignalSource::ForcedEvent {
+            forced_event_key
+        } else {
+            0
+        };
 
-        // Deduplicate by script instance_id, area_id, non-manager thread_id, then spatial proximity.
-        if let Some(idx) = self.find_matching(script_instance_id, script_area_id, thread_id, pos) {
+        // Deduplicate by script instance_id, area_id, forced_event_key, non-manager thread_id,
+        // then spatial proximity.
+        if let Some(idx) = self.find_matching(
+            script_instance_id,
+            script_area_id,
+            forced_key,
+            thread_id,
+            pos,
+        ) {
             let enc = &mut self.encounters[idx];
             let is_confirmed_instance_replacement =
                 source.is_script_instance() && enc.source.is_script_instance() && enc.confirmed;
@@ -225,7 +240,14 @@ impl EncounterTracker {
             if script_area_id != 0 && enc.area_id == 0 {
                 enc.area_id = script_area_id;
             }
-            if !enc.source.is_script_instance() && enc.thread_id == 0 && thread_id != 0 {
+            if forced_key != 0 && enc.forced_event_key == 0 {
+                enc.forced_event_key = forced_key;
+            }
+            if !source.is_script_instance()
+                && !enc.source.is_script_instance()
+                && enc.thread_id == 0
+                && thread_id != 0
+            {
                 enc.thread_id = thread_id;
             }
 
@@ -271,6 +293,7 @@ impl EncounterTracker {
             thread_id,
             instance_id: script_instance_id,
             area_id: script_area_id,
+            forced_event_key: forced_key,
             blip: 0,
             age_secs: 0.0,
             last_refresh_secs: 0.0,
@@ -319,6 +342,7 @@ impl EncounterTracker {
         &self,
         instance_id: u32,
         area_id: u32,
+        forced_event_key: u64,
         thread_id: u32,
         pos: [f32; 3],
     ) -> Option<usize> {
@@ -335,10 +359,22 @@ impl EncounterTracker {
         {
             return Some(idx);
         }
+        if forced_event_key != 0
+            && let Some(idx) = self
+                .encounters
+                .iter()
+                .position(|e| e.forced_event_key == forced_event_key)
+        {
+            return Some(idx);
+        }
         if instance_id == 0
+            && forced_event_key == 0
             && thread_id != 0
             && let Some(idx) = self.encounters.iter().position(|e| {
-                !e.source.is_script_instance() && e.instance_id == 0 && e.thread_id == thread_id
+                !e.source.is_script_instance()
+                    && e.instance_id == 0
+                    && e.forced_event_key == 0
+                    && e.thread_id == thread_id
             })
         {
             return Some(idx);
@@ -433,15 +469,21 @@ impl EncounterTracker {
         None
     }
 
-    /// Removes non-instance encounters owned by `thread_id` (e.g. when `_CLEAR_FORCED_EVENT` fires),
-    /// returning their blip handles so the caller can remove them on the script thread.
-    pub fn remove_by_thread(&mut self, thread_id: u32) -> Vec<BlipHandle> {
-        if thread_id == 0 {
+    /// Removes forced-event encounters matching `key` (from `args[0]` of `_CLEAR_FORCED_EVENT` /
+    /// `_CLEAR_FORCED_EVENT_SITE_STATE`), or falling back to `thread_id` for `ForcedEvent`
+    /// encounters when `key == 0`, without clearing unrelated sonar markers on the same thread.
+    pub fn remove_forced_event(&mut self, key: u64, thread_id: u32) -> Vec<BlipHandle> {
+        if key == 0 && thread_id == 0 {
             return Vec::new();
         }
         let mut blips = Vec::new();
         self.encounters.retain(|e| {
-            if !e.source.is_script_instance() && e.instance_id == 0 && e.thread_id == thread_id {
+            let matches = if key != 0 {
+                e.forced_event_key == key
+            } else {
+                e.source == SignalSource::ForcedEvent && e.thread_id == thread_id
+            };
+            if matches {
                 if e.blip != 0 {
                     blips.push(e.blip);
                 }
@@ -638,6 +680,7 @@ mod tests {
             42,
             0,
             0,
+            0,
             0x1234,
             player,
             cfg,
@@ -656,6 +699,7 @@ mod tests {
             [110.0, 55.0, 10.0],
             None,
             42,
+            0,
             0,
             0,
             0x1234,
@@ -677,6 +721,7 @@ mod tests {
             [115.0, 60.0, 10.0],
             None,
             99,
+            0,
             0,
             0,
             0x5678,
@@ -708,6 +753,7 @@ mod tests {
                 10,
                 0,
                 0,
+                0,
                 0xAAAA,
                 player,
                 cfg,
@@ -723,6 +769,7 @@ mod tests {
                 [50.0, 50.0, 10.0],
                 None,
                 11,
+                0,
                 0,
                 0,
                 mission_hash,
@@ -745,6 +792,7 @@ mod tests {
                 [80.0, 0.0, 10.0],
                 None,
                 77,
+                0,
                 0,
                 0,
                 0x1111,
@@ -778,6 +826,7 @@ mod tests {
                 None,
                 6,
                 0x2c03,
+                0,
                 0,
                 0x5b5eeffe,
                 player,
@@ -815,6 +864,7 @@ mod tests {
                 6,
                 0x2c04,
                 0,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -836,6 +886,7 @@ mod tests {
                 None,
                 6,
                 0x202,
+                0,
                 0,
                 0x5b5eeffe,
                 player,
@@ -866,6 +917,7 @@ mod tests {
                 None,
                 6,
                 0x2602,
+                0,
                 0,
                 0x5b5eeffe,
                 player,
@@ -921,6 +973,7 @@ mod tests {
                 6,
                 0x2401,
                 0,
+                0,
                 0x5b5eeffe,
                 player_far,
                 cfg,
@@ -962,6 +1015,7 @@ mod tests {
                 6,
                 0x2602,
                 0,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -980,6 +1034,7 @@ mod tests {
                 0,
                 0,
                 0xf97f62c9,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1015,6 +1070,7 @@ mod tests {
                 0,
                 0,
                 0xf97f62c9,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1054,6 +1110,7 @@ mod tests {
                 100 + i as u32,
                 0,
                 0,
+                0,
                 0x1111,
                 player,
                 cfg,
@@ -1074,6 +1131,7 @@ mod tests {
             [3_000.0, 0.0, 10.0],
             None,
             999,
+            0,
             0,
             0,
             0x1111,
@@ -1106,6 +1164,7 @@ mod tests {
                 6,
                 0x4101,
                 0,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1126,6 +1185,7 @@ mod tests {
                 None,
                 6,
                 0x4102,
+                0,
                 0,
                 0x5b5eeffe,
                 player,
@@ -1160,6 +1220,7 @@ mod tests {
                 6,
                 0x5001,
                 0,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1182,6 +1243,7 @@ mod tests {
                 None,
                 6,
                 u32::MAX,
+                0,
                 0,
                 0x5b5eeffe,
                 player,
@@ -1215,6 +1277,7 @@ mod tests {
                 6,
                 0x6001,
                 0,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1234,6 +1297,7 @@ mod tests {
                 0,
                 0,
                 0xDEAD_BEEF,
+                0,
                 0x5b5eeffe,
                 player,
                 cfg,
@@ -1271,6 +1335,7 @@ mod tests {
                 6,
                 0x6002,
                 0,
+                0,
                 0x5b5eeffe,
                 player_far,
                 cfg,
@@ -1301,6 +1366,7 @@ mod tests {
                     99,
                     0,
                     area_id,
+                    0,
                     0x1234,
                     player_far,
                     cfg,
@@ -1330,6 +1396,7 @@ mod tests {
                 6,
                 0x6003,
                 0,
+                0,
                 0x5b5eeffe,
                 player_near,
                 cfg,
@@ -1356,6 +1423,7 @@ mod tests {
                 88,
                 0,
                 0,
+                0,
                 0x1234,
                 player_near,
                 cfg,
@@ -1370,5 +1438,115 @@ mod tests {
         let (stale, _) = tracker.advance_and_prune(12.0, player_near, cfg, |_| true, |_| None);
         assert_eq!(stale, vec![7002]);
         assert!(tracker.encounters().is_empty());
+    }
+
+    #[test]
+    fn script_instance_spatial_match_does_not_copy_manager_thread_onto_script_area() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        // Active ScriptArea with thread_id=0 (relies on fallback marker_ttl_secs).
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptArea,
+                [150.0, 0.0, 10.0],
+                None,
+                0,
+                0,
+                0xCAFE_1234,
+                0,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        tracker.encounters_mut()[0].blip = 8001;
+
+        // ScriptInstance on shared manager thread 6 matches within 35m.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [160.0, 0.0, 10.0],
+                None,
+                6,
+                0x7001,
+                0,
+                0,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Updated {
+                idx: 0,
+                moved: true,
+            }
+        );
+        // Must NOT copy the shared manager thread_id onto the ScriptArea encounter.
+        assert_eq!(tracker.encounters()[0].thread_id, 0);
+        assert_eq!(tracker.encounters()[0].instance_id, 0);
+
+        // Fallback TTL still expires the ScriptArea even while thread 6 remains alive.
+        let (stale, _) = tracker.advance_and_prune(250.0, player, cfg, |_| true, |_| None);
+        assert_eq!(stale, vec![8001]);
+        assert!(tracker.encounters().is_empty());
+    }
+
+    #[test]
+    fn forced_event_clear_scopes_by_key_and_preserves_unrelated_sonar() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        // ForcedEvent with key 0xFACE_0001 on thread 50.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ForcedEvent,
+                [100.0, 0.0, 10.0],
+                None,
+                50,
+                0,
+                0,
+                0xFACE_0001,
+                0x1111,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        tracker.encounters_mut()[0].blip = 9101;
+
+        // Unrelated SonarCoords on the same thread 50 at a different site.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::SonarCoords,
+                [250.0, 0.0, 10.0],
+                None,
+                50,
+                0,
+                0,
+                0,
+                0x1111,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added {
+                idx: 1,
+                evicted_blip: None,
+            }
+        );
+        tracker.encounters_mut()[1].blip = 9102;
+
+        // Cross-thread clear for key 0xFACE_0001 removes only the ForcedEvent, keeping sonar.
+        assert_eq!(tracker.remove_forced_event(0xFACE_0001, 99), vec![9101]);
+        assert_eq!(tracker.encounters().len(), 1);
+        assert_eq!(tracker.encounters()[0].blip, 9102);
     }
 }

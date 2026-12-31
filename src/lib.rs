@@ -62,59 +62,138 @@ struct PendingInstance {
 }
 
 /// Unified chronological event queue preserving exact callback ordering between signals and
-/// instance/thread teardowns within the same tick.
+/// instance/forced-event teardowns within the same tick.
 #[derive(Clone, Copy, Debug)]
 enum QueuedEvent {
     Signal(PendingSignal),
     InstanceDestroyed(u32),
     InstanceOutcome(u32),
-    ThreadClear(u32),
+    ForcedEventClear { key: u64, thread_id: u32 },
 }
 
-/// Enqueues a watched-native event into `queue`, preserving exact chronological ordering while
-/// guaranteeing teardown events (`InstanceDestroyed`, `InstanceOutcome`, `ThreadClear`) are never
-/// silently dropped under burst overflow.
-fn push_queued_event(queue: &mut Vec<QueuedEvent>, ev: QueuedEvent) {
-    match ev {
-        QueuedEvent::Signal(_) => {
-            if queue.len() < MAX_QUEUED_EVENTS {
-                queue.push(ev);
+/// Hard-bounded event queue that coalesces duplicate teardowns and records an overflow flag
+/// instead of growing unboundedly under sustained teardown bursts.
+#[derive(Default)]
+struct EventQueue {
+    events: Vec<QueuedEvent>,
+    teardown_overflow: bool,
+}
+
+impl EventQueue {
+    fn clear(&mut self) {
+        self.events.clear();
+        self.teardown_overflow = false;
+    }
+
+    fn take(&mut self) -> (Vec<QueuedEvent>, bool) {
+        (
+            std::mem::take(&mut self.events),
+            std::mem::replace(&mut self.teardown_overflow, false),
+        )
+    }
+
+    fn take_teardowns(&mut self) -> (Vec<QueuedEvent>, bool) {
+        let overflow = std::mem::replace(&mut self.teardown_overflow, false);
+        let mut teardowns = Vec::new();
+        self.events.retain(|e| {
+            if matches!(e, QueuedEvent::Signal(_)) {
+                true
+            } else {
+                teardowns.push(*e);
+                false
+            }
+        });
+        (teardowns, overflow)
+    }
+
+    fn push(&mut self, ev: QueuedEvent) {
+        match ev {
+            QueuedEvent::Signal(_) => {
+                if !self.teardown_overflow && self.events.len() < MAX_QUEUED_EVENTS {
+                    self.events.push(ev);
+                }
+            }
+            QueuedEvent::InstanceDestroyed(iid) => {
+                // Cancel any matching queued init signal for this instance so it cannot confirm.
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Signal(sig)
+                            if sig.source.is_script_instance() && sig.instance_id == iid
+                    )
+                });
+                // Coalesce duplicate teardown (or skip if a stronger InstanceOutcome is queued).
+                if self.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        QueuedEvent::InstanceDestroyed(id) | QueuedEvent::InstanceOutcome(id)
+                            if *id == iid
+                    )
+                }) {
+                    return;
+                }
+                self.push_teardown(ev);
+            }
+            QueuedEvent::InstanceOutcome(iid) => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Signal(sig)
+                            if sig.source.is_script_instance() && sig.instance_id == iid
+                    )
+                });
+                // Coalesce duplicate outcome, or upgrade a queued InstanceDestroyed in place.
+                for existing in &mut self.events {
+                    match existing {
+                        QueuedEvent::InstanceOutcome(id) if *id == iid => return,
+                        QueuedEvent::InstanceDestroyed(id) if *id == iid => {
+                            *existing = QueuedEvent::InstanceOutcome(iid);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                self.push_teardown(ev);
+            }
+            QueuedEvent::ForcedEventClear { key, thread_id } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Signal(sig)
+                            if sig.source == SignalSource::ForcedEvent
+                                && ((key != 0 && sig.forced_event_key == key)
+                                    || (key == 0 && thread_id != 0 && sig.thread_id == thread_id))
+                    )
+                });
+                if self.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        QueuedEvent::ForcedEventClear { key: k, thread_id: t }
+                            if (key != 0 && *k == key) || (key == 0 && *k == 0 && *t == thread_id)
+                    )
+                }) {
+                    return;
+                }
+                self.push_teardown(ev);
             }
         }
-        QueuedEvent::InstanceDestroyed(iid) | QueuedEvent::InstanceOutcome(iid) => {
-            // Cancel any matching queued init signal for this instance so it cannot confirm.
-            queue.retain(|e| {
-                !matches!(
-                    e,
-                    QueuedEvent::Signal(sig)
-                        if sig.source.is_script_instance() && sig.instance_id == iid
-                )
-            });
-            if queue.len() >= MAX_QUEUED_EVENTS
-                && let Some(pos) = queue
-                    .iter()
-                    .position(|e| matches!(e, QueuedEvent::Signal(_)))
+    }
+
+    fn push_teardown(&mut self, ev: QueuedEvent) {
+        if self.events.len() >= MAX_QUEUED_EVENTS {
+            if let Some(pos) = self
+                .events
+                .iter()
+                .position(|e| matches!(e, QueuedEvent::Signal(_)))
             {
-                queue.remove(pos);
+                self.events.remove(pos);
+                self.events.push(ev);
+            } else {
+                // Every slot already holds a unique teardown: cap memory and reconcile on next tick.
+                self.teardown_overflow = true;
             }
-            queue.push(ev);
-        }
-        QueuedEvent::ThreadClear(tid) => {
-            queue.retain(|e| {
-                !matches!(
-                    e,
-                    QueuedEvent::Signal(sig)
-                        if !sig.source.is_script_instance() && sig.thread_id == tid
-                )
-            });
-            if queue.len() >= MAX_QUEUED_EVENTS
-                && let Some(pos) = queue
-                    .iter()
-                    .position(|e| matches!(e, QueuedEvent::Signal(_)))
-            {
-                queue.remove(pos);
-            }
-            queue.push(ev);
+        } else {
+            self.events.push(ev);
         }
     }
 }
@@ -150,7 +229,7 @@ struct EncounterRadar {
     in_own_blip_call: AtomicBool,
     in_own_area_query: AtomicBool,
     watches: Mutex<Vec<(&'static str, u64)>>,
-    pending_events: Mutex<Vec<QueuedEvent>>,
+    pending_events: Mutex<EventQueue>,
     /// Cached `scrGuid -> Vec3` positions observed from `_GET_TRANSFORM_POSITION_FROM_GUID`.
     guid_positions: Mutex<HashMap<[u64; 2], [f32; 3]>>,
     /// Cached `area_id -> Vec3` positions observed from `MISC::_GET_SCRIPT_AREA_POSITION`.
@@ -215,7 +294,49 @@ impl EncounterRadar {
 
     fn push_event(&self, ev: QueuedEvent) {
         if let Ok(mut queue) = self.pending_events.lock() {
-            push_queued_event(&mut queue, ev);
+            queue.push(ev);
+        }
+    }
+
+    /// Drains queued teardowns (and reconciles teardown overflow) when `tick()` must exit early
+    /// due to a missing player ped or coordinates, keeping `pending_events` drained and bounded.
+    ///
+    /// # Safety
+    /// Must be called on the title's script thread.
+    unsafe fn drain_teardowns_only(&self, natives: &pengvin_mod::hooks::Natives) {
+        let (teardowns, overflow) = self
+            .pending_events
+            .lock()
+            .map(|mut q| q.take_teardowns())
+            .unwrap_or_default();
+        if !overflow && teardowns.is_empty() {
+            return;
+        }
+        if let Ok(mut tracker) = self.tracker.lock() {
+            if overflow {
+                for blip in tracker.clear_all() {
+                    if unsafe { does_blip_exist(natives, blip) } {
+                        unsafe { remove_blip(natives, blip) };
+                    }
+                }
+                if let Ok(mut hud) = self.hud.lock() {
+                    *hud = HudSnapshot::default();
+                }
+                return;
+            }
+            for ev in teardowns {
+                let blips = match ev {
+                    QueuedEvent::InstanceDestroyed(iid) => tracker.on_instance_destroyed(iid),
+                    QueuedEvent::InstanceOutcome(iid) => tracker.remove_by_instance(iid),
+                    QueuedEvent::ForcedEventClear { key, thread_id } => {
+                        tracker.remove_forced_event(key, thread_id)
+                    }
+                    QueuedEvent::Signal(_) => Vec::new(),
+                };
+                for blip in blips {
+                    unsafe { remove_blip(natives, blip) };
+                }
+            }
         }
     }
 
@@ -456,14 +577,18 @@ impl EncounterRadar {
         }
 
         if matches!(hash, H_CLEAR_FORCED_EVENT | H_CLEAR_FORCED_EVENT_SITE_STATE) {
-            if caller.thread_id != 0 {
-                self.push_event(QueuedEvent::ThreadClear(caller.thread_id));
+            let key = args.first().copied().unwrap_or(0);
+            if key != 0 || caller.thread_id != 0 {
+                self.push_event(QueuedEvent::ForcedEventClear {
+                    key,
+                    thread_id: caller.thread_id,
+                });
             }
             if debug {
                 self.host.log(
                     LogLevel::Info,
                     &format!(
-                        "watch forced clear hash={hash:#x} thread={} script={:#x}",
+                        "watch forced clear hash={hash:#x} key={key:#x} thread={} script={:#x}",
                         caller.thread_id, caller.script_hash
                     ),
                 );
@@ -561,6 +686,7 @@ impl EncounterRadar {
                     thread_id: caller.thread_id,
                     instance_id,
                     area_id: 0,
+                    forced_event_key: 0,
                     script_hash: caller.script_hash,
                 }));
             }
@@ -615,6 +741,7 @@ impl EncounterRadar {
                     thread_id: 0,
                     instance_id: 0,
                     area_id,
+                    forced_event_key: 0,
                     script_hash: caller.script_hash,
                 }));
             }
@@ -714,6 +841,11 @@ impl EncounterRadar {
             return;
         }
 
+        let forced_event_key = if source == SignalSource::ForcedEvent {
+            args.first().copied().unwrap_or(0)
+        } else {
+            0
+        };
         self.push_event(QueuedEvent::Signal(PendingSignal {
             source,
             pos,
@@ -721,6 +853,7 @@ impl EncounterRadar {
             thread_id: caller.thread_id,
             instance_id: 0,
             area_id: 0,
+            forced_event_key,
             script_hash: caller.script_hash,
         }));
     }
@@ -761,7 +894,7 @@ impl NativeMod for EncounterRadar {
             in_own_blip_call: AtomicBool::new(false),
             in_own_area_query: AtomicBool::new(false),
             watches: Mutex::new(Vec::new()),
-            pending_events: Mutex::new(Vec::new()),
+            pending_events: Mutex::new(EventQueue::default()),
             guid_positions: Mutex::new(HashMap::new()),
             area_positions: Mutex::new(HashMap::new()),
             pending_instances: Mutex::new(HashMap::new()),
@@ -961,6 +1094,9 @@ impl NativeMod for EncounterRadar {
             .default_key(KeyChord::new(VK_F10, MOD_SHIFT))
             .on_trigger(on_test_action, user);
 
+        // Install the 16-byte `text_lookup` detour during `register()` before title threads run.
+        self.blip_hooks.install_label_detour(&host);
+
         // Install ABI v1.6 native watches now that `self` has a stable heap address.
         let installed = install_watches(host, on_native_post, user);
         if installed.is_empty() {
@@ -987,9 +1123,9 @@ impl NativeMod for EncounterRadar {
     }
 
     fn tick(&self, frame: u32, dt: f64, player_ready: bool) {
-        // Install built-in blip style/label detours on the first tick (after all mods have
-        // completed `register()`), so our links sit at the head of PengVIn's detour chains.
-        self.blip_hooks.ensure_installed(&self.host);
+        // Install the `<= 8`-byte map style detours on the first tick (after all mods have
+        // completed `register()`), so our links sit ahead of VISE's non-forwarding search hook.
+        self.blip_hooks.ensure_style_detours_installed(&self.host);
 
         let natives = self.host.natives();
 
@@ -1061,9 +1197,11 @@ impl NativeMod for EncounterRadar {
 
         // SAFETY: `tick` runs on the title's script thread.
         let Some(player) = (unsafe { player_ped_id(&natives) }) else {
+            unsafe { self.drain_teardowns_only(&natives) };
             return;
         };
         let Some(player_pos) = (unsafe { get_entity_coords(&natives, player) }) else {
+            unsafe { self.drain_teardowns_only(&natives) };
             return;
         };
         if let Ok(mut cached) = self.player_pos.lock() {
@@ -1138,6 +1276,7 @@ impl NativeMod for EncounterRadar {
                     thread_id: 0,
                     instance_id: 0,
                     area_id: 0,
+                    forced_event_key: 0,
                     script_hash: 0,
                 }));
             }
@@ -1145,15 +1284,25 @@ impl NativeMod for EncounterRadar {
 
         // 3. Process unified chronological event queue so same-tick init + teardown preserves
         //    exact callback ordering.
-        let events: Vec<QueuedEvent> = self
+        let (events, teardown_overflow) = self
             .pending_events
             .lock()
-            .map(|mut v| std::mem::take(&mut *v))
+            .map(|mut q| q.take())
             .unwrap_or_default();
         let cfg = self.tracker_config();
-        if !events.is_empty()
+        if (teardown_overflow || !events.is_empty())
             && let Ok(mut tracker) = self.tracker.lock()
         {
+            if teardown_overflow {
+                for blip in tracker.clear_all() {
+                    if unsafe { does_blip_exist(&natives, blip) } {
+                        unsafe { remove_blip(&natives, blip) };
+                    }
+                }
+                if let Ok(mut hud) = self.hud.lock() {
+                    *hud = HudSnapshot::default();
+                }
+            }
             for ev in events {
                 match ev {
                     QueuedEvent::InstanceDestroyed(iid) => {
@@ -1166,8 +1315,8 @@ impl NativeMod for EncounterRadar {
                             unsafe { remove_blip(&natives, blip) };
                         }
                     }
-                    QueuedEvent::ThreadClear(tid) => {
-                        for blip in tracker.remove_by_thread(tid) {
+                    QueuedEvent::ForcedEventClear { key, thread_id } => {
+                        for blip in tracker.remove_forced_event(key, thread_id) {
                             unsafe { remove_blip(&natives, blip) };
                         }
                     }
@@ -1212,6 +1361,7 @@ impl NativeMod for EncounterRadar {
                             sig.thread_id,
                             sig.instance_id,
                             sig.area_id,
+                            sig.forced_event_key,
                             sig.script_hash,
                             player_pos,
                             cfg,
@@ -1556,7 +1706,12 @@ declare_mod!(EncounterRadar);
 mod tests {
     use super::*;
 
-    fn dummy_signal(source: SignalSource, thread_id: u32, instance_id: u32) -> PendingSignal {
+    fn dummy_signal(
+        source: SignalSource,
+        thread_id: u32,
+        instance_id: u32,
+        forced_event_key: u64,
+    ) -> PendingSignal {
         PendingSignal {
             source,
             pos: Some([100.0, 50.0, 10.0]),
@@ -1564,82 +1719,117 @@ mod tests {
             thread_id,
             instance_id,
             area_id: 0,
+            forced_event_key,
             script_hash: 0x1234,
         }
     }
 
     #[test]
     fn queue_overflow_never_drops_teardowns_and_cancels_queued_init() {
-        let mut queue = Vec::new();
+        let mut queue = EventQueue::default();
 
-        // Queue a ScriptInstance init, then fill the rest of the queue with unrelated signals.
-        push_queued_event(
-            &mut queue,
-            QueuedEvent::Signal(dummy_signal(SignalSource::ScriptInstance, 6, 0x7001)),
-        );
-        for i in 1..MAX_QUEUED_EVENTS {
-            push_queued_event(
-                &mut queue,
-                QueuedEvent::Signal(dummy_signal(SignalSource::SonarCoords, i as u32, 0)),
-            );
+        // Queue a ScriptInstance init and a ForcedEvent, then fill the rest with sonar signals.
+        queue.push(QueuedEvent::Signal(dummy_signal(
+            SignalSource::ScriptInstance,
+            6,
+            0x7001,
+            0,
+        )));
+        queue.push(QueuedEvent::Signal(dummy_signal(
+            SignalSource::ForcedEvent,
+            5,
+            0,
+            0xFACE_0005,
+        )));
+        for i in 2..MAX_QUEUED_EVENTS {
+            queue.push(QueuedEvent::Signal(dummy_signal(
+                SignalSource::SonarCoords,
+                i as u32,
+                0,
+                0,
+            )));
         }
-        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+        assert_eq!(queue.events.len(), MAX_QUEUED_EVENTS);
 
         // Extra Signal beyond capacity is dropped.
-        push_queued_event(
-            &mut queue,
-            QueuedEvent::Signal(dummy_signal(SignalSource::SonarCoords, 999, 0)),
-        );
-        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+        queue.push(QueuedEvent::Signal(dummy_signal(
+            SignalSource::SonarCoords,
+            999,
+            0,
+            0,
+        )));
+        assert_eq!(queue.events.len(), MAX_QUEUED_EVENTS);
 
         // Teardown for 0x7001 cancels the queued init signal and is retained.
-        push_queued_event(&mut queue, QueuedEvent::InstanceDestroyed(0x7001));
-        assert!(!queue.iter().any(|e| matches!(
+        queue.push(QueuedEvent::InstanceDestroyed(0x7001));
+        assert!(!queue.events.iter().any(|e| matches!(
             e,
             QueuedEvent::Signal(s) if s.source.is_script_instance() && s.instance_id == 0x7001
         )));
         assert!(
             queue
+                .events
                 .iter()
                 .any(|e| matches!(e, QueuedEvent::InstanceDestroyed(0x7001)))
         );
 
-        // Teardown for an already-active instance (not in queue) evicts oldest signal and is retained.
-        push_queued_event(&mut queue, QueuedEvent::InstanceOutcome(0x8888));
-        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+        // Duplicate InstanceDestroyed is coalesced; InstanceOutcome upgrades it in place.
+        let len_before = queue.events.len();
+        queue.push(QueuedEvent::InstanceDestroyed(0x7001));
+        assert_eq!(queue.events.len(), len_before);
+        queue.push(QueuedEvent::InstanceOutcome(0x7001));
+        assert_eq!(queue.events.len(), len_before);
         assert!(
             queue
+                .events
+                .iter()
+                .any(|e| matches!(e, QueuedEvent::InstanceOutcome(0x7001)))
+        );
+
+        // Teardown for an already-active instance evicts oldest signal and is retained.
+        queue.push(QueuedEvent::InstanceOutcome(0x8888));
+        assert_eq!(queue.events.len(), MAX_QUEUED_EVENTS);
+        assert!(
+            queue
+                .events
                 .iter()
                 .any(|e| matches!(e, QueuedEvent::InstanceOutcome(0x8888)))
         );
 
-        // ThreadClear cancels queued non-instance signals for that thread and is retained.
-        push_queued_event(&mut queue, QueuedEvent::ThreadClear(5));
-        assert!(!queue.iter().any(|e| matches!(
+        // ForcedEventClear cancels matching queued ForcedEvent signal and is retained.
+        queue.push(QueuedEvent::ForcedEventClear {
+            key: 0xFACE_0005,
+            thread_id: 99,
+        });
+        assert!(!queue.events.iter().any(|e| matches!(
             e,
-            QueuedEvent::Signal(s) if !s.source.is_script_instance() && s.thread_id == 5
+            QueuedEvent::Signal(s) if s.source == SignalSource::ForcedEvent && s.forced_event_key == 0xFACE_0005
         )));
-        assert!(
-            queue
-                .iter()
-                .any(|e| matches!(e, QueuedEvent::ThreadClear(5)))
-        );
+        assert!(queue.events.iter().any(|e| matches!(
+            e,
+            QueuedEvent::ForcedEventClear {
+                key: 0xFACE_0005,
+                ..
+            }
+        )));
+        assert!(!queue.teardown_overflow);
     }
 
     #[test]
-    fn queue_retains_teardowns_even_when_all_slots_are_teardowns() {
-        let mut queue = Vec::new();
-        for i in 1..=(MAX_QUEUED_EVENTS as u32) {
-            push_queued_event(&mut queue, QueuedEvent::InstanceDestroyed(i));
+    fn queue_stays_hard_bounded_under_sustained_teardown_bursts() {
+        let mut queue = EventQueue::default();
+        for i in 1..=(MAX_QUEUED_EVENTS as u32 * 4) {
+            queue.push(QueuedEvent::InstanceDestroyed(i));
+            assert!(queue.events.len() <= MAX_QUEUED_EVENTS);
         }
-        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+        assert_eq!(queue.events.len(), MAX_QUEUED_EVENTS);
+        assert!(queue.teardown_overflow);
 
-        push_queued_event(&mut queue, QueuedEvent::InstanceOutcome(0xBEEF));
-        assert_eq!(queue.len(), MAX_QUEUED_EVENTS + 1);
-        assert!(
-            queue
-                .iter()
-                .any(|e| matches!(e, QueuedEvent::InstanceOutcome(0xBEEF)))
-        );
+        // `take_teardowns` drains the queue and resets the overflow flag.
+        let (teardowns, overflow) = queue.take_teardowns();
+        assert_eq!(teardowns.len(), MAX_QUEUED_EVENTS);
+        assert!(overflow);
+        assert!(queue.events.is_empty());
+        assert!(!queue.teardown_overflow);
     }
 }
