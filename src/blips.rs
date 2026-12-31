@@ -1,0 +1,514 @@
+//! Built-in custom map blip styles (white/red) and hover text labels using PengVIn's ABI v1.6
+//! shared detour chains (`host.raw().detours`), removing any external VISE dependency.
+//!
+//! All RVAs and prologues are verified for build `1.0.2.1`. Detours are installed lazily on the
+//! first script tick (after all mods have finished `register()`), so our links sit at the front
+//! of PengVIn's detour chains and chain cleanly to any other mod (including VISE if installed) or
+//! to the title's original functions.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use pengvin_mod::detours::{DetourDesc, DetoursApi, HOOK_OK};
+use pengvin_mod::{Host, LogLevel};
+
+use crate::natives::BLIP_STYLE_OBJECTIVE;
+
+/// Custom blip style hash for Ambient Events (white dot on minimap + world map).
+pub const STYLE_AMBIENT_WHITE: u32 = 0x4552_5301;
+/// Custom blip style hash for Interactive Encounters (red dot on minimap + world map).
+pub const STYLE_INTERACTIVE_RED: u32 = 0x4552_5302;
+
+/// Custom hover label hash for Ambient Events (`"Ambient Event"`).
+pub const LABEL_AMBIENT_WHITE: u32 = 0x4552_4C01;
+/// Custom hover label hash for Interactive Encounters (`"Interactive Encounter"`).
+pub const LABEL_INTERACTIVE_RED: u32 = 0x4552_4C02;
+
+// Verified build 1.0.2.1 RVAs and expected function prologues.
+const MAP_STYLE_TABLE_RVA: usize = 0x999_AA00;
+const MAP_COLOUR_VTABLE_RVA: usize = 0x631_63C0;
+
+const MAP_STYLE_SEARCH_RVA: usize = 0x13C_AC80;
+const MAP_STYLE_SEARCH_PROLOGUE: [u8; 6] = [0x56, 0x66, 0x85, 0xD2, 0x74, 0x4D];
+
+const MAP_SET_LOOKUP_RVA: usize = 0x01D_6340;
+const MAP_SET_LOOKUP_PROLOGUE: [u8; 5] = [0x56, 0x83, 0x79, 0x04, 0x00];
+
+const TEXT_LOOKUP_RVA: usize = 0x375_80D0;
+const TEXT_LOOKUP_PROLOGUE: [u8; 16] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78,
+];
+
+const MAP_GLYPH_SLOT: u8 = 0x08;
+const MAP_FRAME_SLOT: u8 = 0x10;
+const TEXT_ANY_TABLE: u64 = 0xFFFF_FFFE_A5B6_7FD4;
+
+const RGB_WHITE: u32 = 0x00FF_FFFF;
+const RGB_RED: u32 = 0x00FF_2828;
+
+const LABEL_WHITE_CSTR: &CStr = c"Ambient Event";
+const LABEL_RED_CSTR: &CStr = c"Interactive Encounter";
+
+#[repr(C)]
+struct MapColourComponent {
+    vtable: *const c_void,
+    mask: u8,
+    _pad: [u8; 7],
+    colour: u32,
+    raw: u8,
+    _tail: [u8; 3],
+}
+
+#[repr(C)]
+struct MapStyleRecord {
+    parent: u32,
+    group: u32,
+    unknown: u32,
+    count: u32,
+    components: *const *const c_void,
+    condition: u64,
+}
+
+#[repr(C)]
+struct CustomStyle {
+    record: MapStyleRecord,
+    components: [*const c_void; 2],
+    glyph_colour: MapColourComponent,
+    frame_colour: MapColourComponent,
+}
+
+struct StyleBundle {
+    white: Box<CustomStyle>,
+    red: Box<CustomStyle>,
+}
+
+// SAFETY: `StyleBundle` holds immutable title-read records initialized once before detours go live.
+unsafe impl Send for StyleBundle {}
+unsafe impl Sync for StyleBundle {}
+
+#[repr(transparent)]
+struct TextEntryVtable([*const c_void; 6]);
+
+// SAFETY: `TextEntryVtable` holds immutable function pointers.
+unsafe impl Sync for TextEntryVtable {}
+
+#[repr(C)]
+struct TextEntry {
+    vtable: *const TextEntryVtable,
+    text: *const c_char,
+}
+
+// SAFETY: `TextEntry` holds immutable pointers to static C strings and a static vtable.
+unsafe impl Sync for TextEntry {}
+
+const _: () = assert!(std::mem::size_of::<MapColourComponent>() == 0x18);
+const _: () = assert!(std::mem::size_of::<MapStyleRecord>() == 0x20);
+const _: () = assert!(std::mem::size_of::<TextEntry>() == 2 * std::mem::size_of::<*const c_void>());
+
+/// Converts `0xRRGGBB` to the title's `0x00BBGGRR` map colour format.
+const fn map_title_colour(rgb: u32) -> u32 {
+    ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)
+}
+
+fn build_style(colour_vtable: *const c_void, rgb: u32) -> Box<CustomStyle> {
+    let bgr = map_title_colour(rgb);
+    let mut style = Box::new(CustomStyle {
+        record: MapStyleRecord {
+            parent: BLIP_STYLE_OBJECTIVE,
+            group: 0,
+            unknown: 0,
+            count: 2,
+            components: std::ptr::null(),
+            condition: 0,
+        },
+        components: [std::ptr::null(); 2],
+        glyph_colour: MapColourComponent {
+            vtable: colour_vtable,
+            mask: MAP_GLYPH_SLOT,
+            _pad: [0; 7],
+            colour: bgr,
+            raw: 1,
+            _tail: [0; 3],
+        },
+        frame_colour: MapColourComponent {
+            vtable: colour_vtable,
+            mask: MAP_FRAME_SLOT,
+            _pad: [0; 7],
+            colour: bgr,
+            raw: 1,
+            _tail: [0; 3],
+        },
+    });
+    // Wire self-referential pointers now that the `CustomStyle` lives at a stable heap address.
+    let glyph_ptr = (&raw const style.glyph_colour).cast::<c_void>();
+    let frame_ptr = (&raw const style.frame_colour).cast::<c_void>();
+    style.components[0] = glyph_ptr;
+    style.components[1] = frame_ptr;
+    style.record.components = style.components.as_ptr();
+    style
+}
+
+static STYLES: OnceLock<StyleBundle> = OnceLock::new();
+static STYLES_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LABELS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MAP_STYLE_TABLE_PTR: AtomicUsize = AtomicUsize::new(0);
+
+static MAP_STYLE_SEARCH_ORIG: AtomicUsize = AtomicUsize::new(0);
+static MAP_SET_LOOKUP_ORIG: AtomicUsize = AtomicUsize::new(0);
+static TEXT_LOOKUP_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+extern "win64" fn text_entry_get(self_ptr: *const TextEntry, _unk: i32, record: *mut u8) -> bool {
+    if self_ptr.is_null() || record.is_null() {
+        return false;
+    }
+    // SAFETY: `self_ptr` points to one of our static `TextEntry` records; `record` is the title's
+    // localized-text output struct whose `+0x18` field receives the UTF-8 string pointer.
+    unsafe {
+        let text = (*self_ptr).text;
+        if text.is_null() {
+            return false;
+        }
+        std::ptr::write_unaligned(record.add(0x18).cast::<*const c_char>(), text);
+    }
+    true
+}
+
+extern "win64" fn text_entry_other(
+    _self_ptr: *const c_void,
+    _unk: i32,
+    _record: *mut c_void,
+) -> bool {
+    false
+}
+
+static TEXT_ENTRY_VTABLE: TextEntryVtable = TextEntryVtable([
+    text_entry_other as *const c_void,
+    text_entry_get as *const c_void,
+    text_entry_other as *const c_void,
+    text_entry_other as *const c_void,
+    text_entry_other as *const c_void,
+    text_entry_other as *const c_void,
+]);
+
+static TEXT_ENTRY_WHITE: TextEntry = TextEntry {
+    vtable: &raw const TEXT_ENTRY_VTABLE,
+    text: LABEL_WHITE_CSTR.as_ptr(),
+};
+
+static TEXT_ENTRY_RED: TextEntry = TextEntry {
+    vtable: &raw const TEXT_ENTRY_VTABLE,
+    text: LABEL_RED_CSTR.as_ptr(),
+};
+
+extern "win64" fn map_style_search_detour(
+    table: *const c_void,
+    count: u16,
+    key: u32,
+) -> *const c_void {
+    if STYLES_ACTIVE.load(Ordering::Acquire)
+        && (key == STYLE_AMBIENT_WHITE || key == STYLE_INTERACTIVE_RED)
+        && let Some(bundle) = STYLES.get()
+    {
+        let table_slot = MAP_STYLE_TABLE_PTR.load(Ordering::Acquire);
+        // SAFETY: `table_slot` is `title_base + MAP_STYLE_TABLE_RVA`, holding the live map style
+        // table pointer. Answering only when `table` matches avoids colliding with other tables.
+        let is_style_table =
+            table_slot != 0 && unsafe { *(table_slot as *const *const c_void) } == table;
+        if is_style_table {
+            if key == STYLE_AMBIENT_WHITE {
+                return (&raw const bundle.white.record).cast::<c_void>();
+            }
+            return (&raw const bundle.red.record).cast::<c_void>();
+        }
+    }
+    let orig = MAP_STYLE_SEARCH_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return std::ptr::null();
+    }
+    // SAFETY: `orig` is the Win64 trampoline populated by PengVIn's detour chain.
+    let f: extern "win64" fn(*const c_void, u16, u32) -> *const c_void =
+        unsafe { std::mem::transmute(orig) };
+    f(table, count, key)
+}
+
+extern "win64" fn map_set_lookup_detour(set: *const c_void, key: u32) -> u8 {
+    let effective_key = if STYLES_ACTIVE.load(Ordering::Acquire)
+        && (key == STYLE_AMBIENT_WHITE || key == STYLE_INTERACTIVE_RED)
+    {
+        BLIP_STYLE_OBJECTIVE
+    } else {
+        key
+    };
+    let orig = MAP_SET_LOOKUP_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    // SAFETY: `orig` is the Win64 trampoline populated by PengVIn's detour chain.
+    let f: extern "win64" fn(*const c_void, u32) -> u8 = unsafe { std::mem::transmute(orig) };
+    f(set, effective_key)
+}
+
+extern "win64" fn text_lookup_detour(
+    table: *mut u64,
+    hash: u32,
+    exact: u8,
+    table_found: *mut u64,
+) -> *mut c_void {
+    if LABELS_ACTIVE.load(Ordering::Acquire) {
+        let entry: Option<*const TextEntry> = match hash {
+            LABEL_AMBIENT_WHITE => Some(&raw const TEXT_ENTRY_WHITE),
+            LABEL_INTERACTIVE_RED => Some(&raw const TEXT_ENTRY_RED),
+            _ => None,
+        };
+        if let Some(entry_ptr) = entry {
+            // SAFETY: when non-null, `table` and `table_found` are out-params written by the
+            // title's text lookup function.
+            unsafe {
+                if !table.is_null() {
+                    *table = TEXT_ANY_TABLE;
+                }
+                if !table_found.is_null() {
+                    *table_found = TEXT_ANY_TABLE;
+                }
+            }
+            return entry_ptr.cast_mut().cast::<c_void>();
+        }
+    }
+    let orig = TEXT_LOOKUP_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `orig` is the Win64 trampoline populated by PengVIn's detour chain.
+    let f: extern "win64" fn(*mut u64, u32, u8, *mut u64) -> *mut c_void =
+        unsafe { std::mem::transmute(orig) };
+    f(table, hash, exact, table_found)
+}
+
+#[derive(Default)]
+struct DetourHandles {
+    style_search: Option<u64>,
+    set_lookup: Option<u64>,
+    text_lookup: Option<u64>,
+}
+
+/// Manages built-in PengVIn ABI v1.6 detours for custom white/red blip styles and hover labels.
+#[derive(Default)]
+pub struct BlipHooks {
+    attempted: AtomicBool,
+    styles_ready: AtomicBool,
+    labels_ready: AtomicBool,
+    handles: Mutex<DetourHandles>,
+}
+
+impl BlipHooks {
+    pub fn style_white(&self) -> u32 {
+        if self.styles_ready.load(Ordering::Acquire) {
+            STYLE_AMBIENT_WHITE
+        } else {
+            0
+        }
+    }
+
+    pub fn style_red(&self) -> u32 {
+        if self.styles_ready.load(Ordering::Acquire) {
+            STYLE_INTERACTIVE_RED
+        } else {
+            0
+        }
+    }
+
+    pub fn label_white(&self) -> u32 {
+        if self.labels_ready.load(Ordering::Acquire) {
+            LABEL_AMBIENT_WHITE
+        } else {
+            0
+        }
+    }
+
+    pub fn label_red(&self) -> u32 {
+        if self.labels_ready.load(Ordering::Acquire) {
+            LABEL_INTERACTIVE_RED
+        } else {
+            0
+        }
+    }
+
+    /// Installs the detours once on the first script tick (after all mods have finished
+    /// `register()`). Returns `true` if custom styles or labels newly became ready.
+    pub fn ensure_installed(&self, host: &Host) -> bool {
+        if self.attempted.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+
+        let base = host.title_base();
+        if base == 0 {
+            host.log(
+                LogLevel::Warn,
+                "custom blip styles/labels skipped: title_base is 0",
+            );
+            return false;
+        }
+
+        MAP_STYLE_TABLE_PTR.store(base + MAP_STYLE_TABLE_RVA, Ordering::Release);
+        let colour_vtable = (base + MAP_COLOUR_VTABLE_RVA) as *const c_void;
+        let _ = STYLES.get_or_init(|| StyleBundle {
+            white: build_style(colour_vtable, RGB_WHITE),
+            red: build_style(colour_vtable, RGB_RED),
+        });
+
+        let detours = &host.raw().detours;
+        let mut installed_styles = false;
+        let mut installed_labels = false;
+        let mut h = DetourHandles::default();
+
+        // 1. Custom map blip styles (search + filter-set lookup).
+        let search_res = install_detour(
+            detours,
+            base + MAP_STYLE_SEARCH_RVA,
+            &MAP_STYLE_SEARCH_PROLOGUE,
+            map_style_search_detour as *const () as usize,
+            &MAP_STYLE_SEARCH_ORIG,
+        );
+        let set_res = if search_res.is_ok() {
+            install_detour(
+                detours,
+                base + MAP_SET_LOOKUP_RVA,
+                &MAP_SET_LOOKUP_PROLOGUE,
+                map_set_lookup_detour as *const () as usize,
+                &MAP_SET_LOOKUP_ORIG,
+            )
+        } else {
+            Err(0)
+        };
+
+        match (search_res, set_res) {
+            (Ok(h_search), Ok(h_set)) => {
+                h.style_search = Some(h_search);
+                h.set_lookup = Some(h_set);
+                STYLES_ACTIVE.store(true, Ordering::Release);
+                self.styles_ready.store(true, Ordering::Release);
+                installed_styles = true;
+                host.log(
+                    LogLevel::Info,
+                    &format!(
+                        "installed built-in blip style detours: white={STYLE_AMBIENT_WHITE:#010x} red={STYLE_INTERACTIVE_RED:#010x}"
+                    ),
+                );
+            }
+            (Ok(h_search), Err(rc)) => {
+                unsafe {
+                    let _ = (detours.remove)(detours.ctx, h_search);
+                }
+                host.log(
+                    LogLevel::Warn,
+                    &format!(
+                        "custom blip styles inactive: map_set_lookup detour failed (code={rc}); using stock blip styles"
+                    ),
+                );
+            }
+            (Err(rc), _) => {
+                host.log(
+                    LogLevel::Warn,
+                    &format!(
+                        "custom blip styles inactive: map_style_search detour failed (code={rc}); using stock blip styles"
+                    ),
+                );
+            }
+        }
+
+        // 2. Custom hover text labels.
+        match install_detour(
+            detours,
+            base + TEXT_LOOKUP_RVA,
+            &TEXT_LOOKUP_PROLOGUE,
+            text_lookup_detour as *const () as usize,
+            &TEXT_LOOKUP_ORIG,
+        ) {
+            Ok(h_text) => {
+                h.text_lookup = Some(h_text);
+                LABELS_ACTIVE.store(true, Ordering::Release);
+                self.labels_ready.store(true, Ordering::Release);
+                installed_labels = true;
+                host.log(
+                    LogLevel::Info,
+                    &format!(
+                        "installed built-in blip label detour: white={LABEL_AMBIENT_WHITE:#010x} red={LABEL_INTERACTIVE_RED:#010x}"
+                    ),
+                );
+            }
+            Err(rc) => {
+                host.log(
+                    LogLevel::Warn,
+                    &format!("custom blip labels inactive: text_lookup detour failed (code={rc})"),
+                );
+            }
+        }
+
+        if let Ok(mut guard) = self.handles.lock() {
+            *guard = h;
+        }
+        installed_styles || installed_labels
+    }
+
+    /// Unlinks all installed detours cleanly on mod shutdown.
+    pub fn shutdown(&self, host: &Host) {
+        STYLES_ACTIVE.store(false, Ordering::Release);
+        LABELS_ACTIVE.store(false, Ordering::Release);
+        self.styles_ready.store(false, Ordering::Release);
+        self.labels_ready.store(false, Ordering::Release);
+        let detours = &host.raw().detours;
+        if let Ok(mut guard) = self.handles.lock() {
+            if let Some(h) = guard.set_lookup.take() {
+                unsafe {
+                    let _ = (detours.remove)(detours.ctx, h);
+                }
+            }
+            if let Some(h) = guard.style_search.take() {
+                unsafe {
+                    let _ = (detours.remove)(detours.ctx, h);
+                }
+            }
+            if let Some(h) = guard.text_lookup.take() {
+                unsafe {
+                    let _ = (detours.remove)(detours.ctx, h);
+                }
+            }
+        }
+    }
+}
+
+fn install_detour(
+    detours: &DetoursApi,
+    target: usize,
+    expected: &[u8],
+    detour: usize,
+    orig_slot: &AtomicUsize,
+) -> Result<u64, u32> {
+    let desc = DetourDesc {
+        size: DetourDesc::SIZE_V1_6,
+        flags: 0,
+        target,
+        expected: expected.as_ptr(),
+        expected_len: expected.len(),
+        detour,
+        // PengVIn writes the trampoline pointer before activating the link.
+        out_original: orig_slot.as_ptr(),
+    };
+    let mut handle: u64 = 0;
+    // SAFETY: `desc` borrows `expected` synchronously; `orig_slot` is a static `AtomicUsize`.
+    let rc = unsafe { (detours.install)(detours.ctx, &raw const desc, &raw mut handle) };
+    if rc == HOOK_OK { Ok(handle) } else { Err(rc) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RGB_RED, RGB_WHITE, map_title_colour};
+
+    #[test]
+    fn converts_rgb_to_title_bgr() {
+        assert_eq!(map_title_colour(RGB_WHITE), 0x00FF_FFFF);
+        assert_eq!(map_title_colour(RGB_RED), 0x0028_28FF);
+        assert_eq!(map_title_colour(0x123456), 0x0056_3412);
+    }
+}

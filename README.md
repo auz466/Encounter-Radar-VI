@@ -14,7 +14,7 @@ A native Linux mod for PengVIn (ABI v1.6) that watches the title's world-event, 
 - **Persistent Minimap & World-Map Markers**:
   - Places markers visible on both the minimap and the pause/world map.
   - **Arrival-aware teardown**: If the title's spawner instance hands off to the encounter's scripted sequence while you are still driving over, the marker stays alive until you arrive within 30m (then clears shortly after), leave despawn range, or hit the optional fallback timeout.
-  - **Custom VISE styles & hover labels**: Registers crisp custom white (`"Ambient Event"`) and red (`"Interactive Encounter"`) dot styles and map hover labels directly via VISE's native GameUI bridge (`vise.gameui.ready`) — no companion script files or extra setup required.
+  - **Custom styles & hover labels**: Registers crisp custom white (`"Ambient Event"`) and red (`"Interactive Encounter"`) dot styles and map hover labels directly via PengVIn's ABI v1.6 shared detour chains — no external script framework required.
 - **Notifications & Top HUD Pill**:
   - Corner toast with encounter type, distance, and compass direction.
   - Live top-center HUD radar pill that automatically shifts below the title's top compass bar when it is visible.
@@ -34,12 +34,11 @@ All settings are live-editable under **Pause → Settings → PengVIn → Mods �
 ## Requirements
 
 - **PengVIn** (ABI v1.6+)
-- **VISE** (for custom white/red world-map & minimap blip styles and `"Ambient Event"` / `"Interactive Encounter"` hover labels)
 
 ## Installation
 
 ### From PengVIn Mod Browser / Source
-1. Install and enable **VISE** and **Encounter Radar** from **PengVIn Launcher → Mods** (or add this repository under **Sources**).
+1. Install and enable **Encounter Radar** from **PengVIn Launcher → Mods** (or add this repository under **Sources**).
 
 ### Manual Build
 
@@ -50,7 +49,7 @@ cargo build --release --locked
 ```
 
 1. Copy `target/release/libencounter_radar.so`, `mod.toml`, `icon.svg`, and `README.md` into `<your-mods-folder>/encounter-radar/`.
-2. Enable **VISE** and **Encounter Radar** in **PengVIn Launcher → Mods**.
+2. Enable **Encounter Radar** in **PengVIn Launcher → Mods**.
 
 ## License
 

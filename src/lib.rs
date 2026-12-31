@@ -3,13 +3,13 @@
 //! Watches the title's radar sonar, script-instance, and forced world-event script natives via
 //! PengVIn's ABI v1.6 `native_watch`, notifies the player (toast, live HUD radar pill, optional
 //! audio chime), and adds a persistent map marker (`MAP::BLIP_ADD_FOR_ENTITY` /
-//! `MAP::BLIP_ADD_FOR_COORDS`) with custom white/red styles and hover labels via VISE's native
-//! GameUI bridge (`vise.gameui.ready`).
+//! `MAP::BLIP_ADD_FOR_COORDS`) with custom white/red styles and hover labels via built-in
+//! PengVIn ABI v1.6 shared detours (`host.raw().detours`).
 
 mod audio;
+mod blips;
 mod natives;
 mod tracker;
-mod vise_ui;
 mod watcher;
 
 use std::collections::HashMap;
@@ -23,6 +23,7 @@ use pengvin_mod::input::{MOD_SHIFT, VK_F8, VK_F9, VK_F10};
 use pengvin_mod::overlay::Overlay;
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
+use crate::blips::BlipHooks;
 use crate::natives::{
     BLIP_STYLE_OBJECTIVE, BLIP_STYLE_WAYPOINT, H_ADD_FORCED_EVENT_AT_COORDS, H_BLIP_ADD_FOR_COORDS,
     H_BLIP_ADD_FOR_ENTITY, H_CLEAR_FORCED_EVENT, H_CLEAR_FORCED_EVENT_SITE_STATE,
@@ -39,7 +40,6 @@ use crate::tracker::{
     EncounterTracker, HudSnapshot, IngestOutcome, PendingSignal, SignalSource, TrackerConfig,
     cardinal_direction, distance_2d,
 };
-use crate::vise_ui::ViseUiBridge;
 use crate::watcher::{
     current_caller_thread, extract_coord_native_pos, extract_coords_with_memory,
     extract_entity_from_args, install_watches, is_plausible_world_pos, preview_struct_words,
@@ -117,8 +117,8 @@ struct EncounterRadar {
     last_poll_frame: AtomicU32,
     /// Accumulated elapsed frame time (seconds) between lifecycle polls.
     poll_accum_secs: Mutex<f64>,
-    /// Native VISE GameUI bridge for custom white/red blip styles and hover text labels.
-    vise_ui: ViseUiBridge,
+    /// Built-in PengVIn ABI v1.6 detours for custom white/red blip styles and hover text labels.
+    blip_hooks: BlipHooks,
     /// Whether the title's top compass / radar bar (`HUD` group `0x58`) is currently visible.
     top_compass_visible: AtomicBool,
     last_compass_states: Mutex<Option<[u32; 3]>>,
@@ -143,9 +143,9 @@ impl EncounterRadar {
 
     fn blip_style_for(&self, source: SignalSource) -> u32 {
         let custom = if source.is_major_event() {
-            self.vise_ui.style_red()
+            self.blip_hooks.style_red()
         } else {
-            self.vise_ui.style_white()
+            self.blip_hooks.style_white()
         };
         if custom != 0 {
             custom
@@ -158,9 +158,9 @@ impl EncounterRadar {
 
     fn blip_label_for(&self, source: SignalSource) -> u32 {
         if source.is_major_event() {
-            self.vise_ui.label_red()
+            self.blip_hooks.label_red()
         } else {
-            self.vise_ui.label_white()
+            self.blip_hooks.label_white()
         }
     }
 
@@ -212,28 +212,6 @@ impl EncounterRadar {
             }
         }
         blip
-    }
-
-    /// Recreates blips for all confirmed encounters (e.g. when VISE styles finish registering late).
-    ///
-    /// # Safety
-    /// Must be called on the title's script thread.
-    unsafe fn refresh_all_markers(&self, natives: &pengvin_mod::hooks::Natives) {
-        if !self.add_map_marker.load(Ordering::Acquire) {
-            return;
-        }
-        if let Ok(mut tracker) = self.tracker.lock() {
-            for enc in tracker.encounters_mut() {
-                if !enc.confirmed {
-                    continue;
-                }
-                if enc.blip != 0 {
-                    unsafe { remove_blip(natives, enc.blip) };
-                    enc.blip = 0;
-                }
-                enc.blip = unsafe { self.create_marker(enc.source, enc.pos, enc.entity) };
-            }
-        }
     }
 
     fn notify_spawn(&self, source: SignalSource, player_pos: [f32; 3], target_pos: [f32; 3]) {
@@ -742,7 +720,7 @@ impl NativeMod for EncounterRadar {
             hud: Mutex::new(HudSnapshot::default()),
             last_poll_frame: AtomicU32::new(0),
             poll_accum_secs: Mutex::new(0.0),
-            vise_ui: ViseUiBridge::default(),
+            blip_hooks: BlipHooks::default(),
             top_compass_visible: AtomicBool::new(false),
             last_compass_states: Mutex::new(None),
         })
@@ -955,13 +933,14 @@ impl NativeMod for EncounterRadar {
             *guard = installed;
         }
 
-        // Connect to VISE's native GameUI bridge for custom white/red blip styles and hover labels.
-        self.vise_ui.subscribe(&host);
-
         Ok(())
     }
 
     fn tick(&self, frame: u32, dt: f64, player_ready: bool) {
+        // Install built-in blip style/label detours on the first tick (after all mods have
+        // completed `register()`), so our links sit at the head of PengVIn's detour chains.
+        self.blip_hooks.ensure_installed(&self.host);
+
         if !player_ready {
             if let Ok(mut evs) = self.pending_events.lock() {
                 evs.clear();
@@ -1255,13 +1234,10 @@ impl NativeMod for EncounterRadar {
             }
         }
 
-        // 5. Periodic lifecycle polling, VISE style registration, stabilization & HUD refresh.
+        // 5. Periodic lifecycle polling, stabilization & HUD refresh.
         let last = self.last_poll_frame.load(Ordering::Relaxed);
         if frame.wrapping_sub(last) >= POLL_INTERVAL_FRAMES {
             self.last_poll_frame.store(frame, Ordering::Relaxed);
-            if unsafe { self.vise_ui.poll_register(&self.host) } {
-                unsafe { self.refresh_all_markers(&natives) };
-            }
             if let Some(states) = read_compass_group_states(&self.host) {
                 // Observed HUD group 0x58 states in title build 1.0.2.1:
                 // 4 / 1 = visible (on-foot / active), 8 = faded/transitioning, 2 = hidden (menu/off).
@@ -1393,7 +1369,7 @@ impl NativeMod for EncounterRadar {
     }
 
     fn shutdown(&self) {
-        self.vise_ui.shutdown(&self.host);
+        self.blip_hooks.shutdown(&self.host);
         if let Ok(mut watches) = self.watches.lock() {
             remove_watches(self.host, &mut watches);
         }
