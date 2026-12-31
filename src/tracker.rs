@@ -55,7 +55,7 @@ pub struct PendingSignal {
     pub thread_id: u32,
     pub instance_id: u32,
     pub area_id: u32,
-    pub forced_event_key: u64,
+    pub forced_event_key: u32,
     pub script_hash: u32,
 }
 
@@ -68,7 +68,7 @@ pub struct ActiveEncounter {
     pub thread_id: u32,
     pub instance_id: u32,
     pub area_id: u32,
-    pub forced_event_key: u64,
+    pub forced_event_key: u32,
     pub blip: BlipHandle,
     pub age_secs: f64,
     pub last_refresh_secs: f64,
@@ -181,7 +181,7 @@ impl EncounterTracker {
         thread_id: u32,
         instance_id: u32,
         area_id: u32,
-        forced_event_key: u64,
+        forced_event_key: u32,
         script_hash: u32,
         player_pos: [f32; 3],
         cfg: TrackerConfig,
@@ -240,7 +240,10 @@ impl EncounterTracker {
             if script_area_id != 0 && enc.area_id == 0 {
                 enc.area_id = script_area_id;
             }
-            if forced_key != 0 && enc.forced_event_key == 0 {
+            if forced_key != 0
+                && enc.source == SignalSource::ForcedEvent
+                && enc.forced_event_key == 0
+            {
                 enc.forced_event_key = forced_key;
             }
             if !source.is_script_instance()
@@ -344,7 +347,7 @@ impl EncounterTracker {
         &self,
         instance_id: u32,
         area_id: u32,
-        forced_event_key: u64,
+        forced_event_key: u32,
         thread_id: u32,
         pos: [f32; 3],
     ) -> Option<usize> {
@@ -362,10 +365,9 @@ impl EncounterTracker {
             return Some(idx);
         }
         if forced_event_key != 0
-            && let Some(idx) = self
-                .encounters
-                .iter()
-                .position(|e| e.forced_event_key == forced_event_key)
+            && let Some(idx) = self.encounters.iter().position(|e| {
+                e.source == SignalSource::ForcedEvent && e.forced_event_key == forced_event_key
+            })
         {
             return Some(idx);
         }
@@ -474,14 +476,14 @@ impl EncounterTracker {
     /// Removes forced-event encounters matching `key` (from `args[0]` of `_CLEAR_FORCED_EVENT` /
     /// `_CLEAR_FORCED_EVENT_SITE_STATE`), or falling back to `thread_id` for `ForcedEvent`
     /// encounters when `key == 0`, without clearing unrelated sonar markers on the same thread.
-    pub fn remove_forced_event(&mut self, key: u64, thread_id: u32) -> Vec<BlipHandle> {
+    pub fn remove_forced_event(&mut self, key: u32, thread_id: u32) -> Vec<BlipHandle> {
         if key == 0 && thread_id == 0 {
             return Vec::new();
         }
         let mut blips = Vec::new();
         self.encounters.retain(|e| {
             let matches = if key != 0 {
-                e.forced_event_key == key
+                e.source == SignalSource::ForcedEvent && e.forced_event_key == key
             } else {
                 e.source == SignalSource::ForcedEvent && e.thread_id == thread_id
             };
@@ -1573,5 +1575,90 @@ mod tests {
         assert_eq!(tracker.remove_forced_event(0xFACE_0001, 99), vec![9101]);
         assert_eq!(tracker.encounters().len(), 1);
         assert_eq!(tracker.encounters()[0].blip, 9102);
+
+        // Nearby ForcedEvent spatially matching a ScriptInstance must NOT let remove_forced_event
+        // bypass the ScriptInstance's lifecycle tracking.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [400.0, 0.0, 10.0],
+                None,
+                6,
+                0x8001,
+                0,
+                0,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 1,
+                evicted_blip: None,
+            }
+        );
+        let (_, confirmed) = tracker.advance_and_prune(2.0, player, cfg, |_| true, |_| None);
+        assert_eq!(confirmed, vec![1]);
+        tracker.encounters_mut()[1].blip = 9103;
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ForcedEvent,
+                [405.0, 0.0, 10.0],
+                None,
+                50,
+                0,
+                0,
+                0xFACE_0002,
+                0x1111,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Updated {
+                idx: 1,
+                moved: true,
+            }
+        );
+        assert_eq!(tracker.encounters()[1].forced_event_key, 0);
+        assert!(tracker.remove_forced_event(0xFACE_0002, 50).is_empty());
+        assert_eq!(tracker.encounters().len(), 2);
+    }
+
+    #[test]
+    fn despawned_sonar_entity_clears_thread_and_retires_on_fallback_ttl() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::SonarEntity,
+                [120.0, 0.0, 10.0],
+                Some([0x1234, 0x5678]),
+                42,
+                0,
+                0,
+                0,
+                0x1111,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        tracker.encounters_mut()[0].blip = 9201;
+
+        // Entity despawns (`entity_pos` returns `None`) while caller thread 42 stays alive.
+        let (stale1, _) = tracker.advance_and_prune(1.0, player, cfg, |_| true, |_| None);
+        assert!(stale1.is_empty());
+        assert!(tracker.encounters()[0].entity.is_none());
+        assert_eq!(tracker.encounters()[0].thread_id, 0);
+        // Position stays at last known coordinates (not overwritten with origin).
+        assert_eq!(tracker.encounters()[0].pos, [120.0, 0.0, 10.0]);
+
+        // Fallback TTL now retires the blip even while thread 42 remains alive.
+        let (stale2, _) = tracker.advance_and_prune(200.0, player, cfg, |_| true, |_| None);
+        assert_eq!(stale2, vec![9201]);
+        assert!(tracker.encounters().is_empty());
     }
 }

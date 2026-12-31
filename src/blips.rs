@@ -1,10 +1,12 @@
 //! Built-in custom map blip styles (white/red) and hover text labels using PengVIn's ABI v1.6
 //! shared detour chains (`host.raw().detours`), removing any external VISE dependency.
 //!
-//! All RVAs and prologues are verified for build `1.0.2.1`. The 16-byte `text_lookup` detour is
-//! installed during `register()` (before title threads begin executing), while the `<= 8`-byte
-//! map style detours (`map_style_search` and `map_set_lookup`) are installed lazily on the first
-//! script tick so they sit ahead of VISE's non-forwarding search hook if VISE is also enabled.
+//! All RVAs and prologues are verified for build `1.0.2.1`. All title code-page patches
+//! (`text_lookup`, `map_set_lookup`, and a pass-through anchor link on `map_style_search`) are
+//! installed during `register()` before title threads begin executing. On the first script tick,
+//! the active `map_style_search` link is prepended onto that already-established chain (atomic
+//! `head_slot` pointer update only, zero live code-page patching) so it sits ahead of VISE's
+//! non-forwarding search hook if VISE is also enabled.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -161,6 +163,7 @@ static STYLES_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LABELS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_STYLE_TABLE_PTR: AtomicUsize = AtomicUsize::new(0);
 
+static MAP_STYLE_SEARCH_ANCHOR_ORIG: AtomicUsize = AtomicUsize::new(0);
 static MAP_STYLE_SEARCH_ORIG: AtomicUsize = AtomicUsize::new(0);
 static MAP_SET_LOOKUP_ORIG: AtomicUsize = AtomicUsize::new(0);
 static TEXT_LOOKUP_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -211,6 +214,24 @@ static TEXT_ENTRY_RED: TextEntry = TextEntry {
     vtable: &raw const TEXT_ENTRY_VTABLE,
     text: LABEL_RED_CSTR.as_ptr(),
 };
+
+/// Pass-through anchor link installed during `register()` to establish the `map_style_search`
+/// PengVIn detour chain before title threads start, allowing the active style link to be
+/// prepended on the first `tick()` via an atomic `head_slot` update with zero live code patching.
+extern "win64" fn map_style_search_anchor_detour(
+    table: *const c_void,
+    count: u16,
+    key: u32,
+) -> *const c_void {
+    let orig = MAP_STYLE_SEARCH_ANCHOR_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return std::ptr::null();
+    }
+    // SAFETY: `orig` is the Win64 trampoline populated by PengVIn's detour chain.
+    let f: extern "win64" fn(*const c_void, u16, u32) -> *const c_void =
+        unsafe { std::mem::transmute(orig) };
+    f(table, count, key)
+}
 
 extern "win64" fn map_style_search_detour(
     table: *const c_void,
@@ -298,6 +319,7 @@ extern "win64" fn text_lookup_detour(
 
 #[derive(Default)]
 struct DetourHandles {
+    style_search_anchor: Option<u64>,
     style_search: Option<u64>,
     set_lookup: Option<u64>,
     text_lookup: Option<u64>,
@@ -306,7 +328,8 @@ struct DetourHandles {
 /// Manages built-in PengVIn ABI v1.6 detours for custom white/red blip styles and hover labels.
 #[derive(Default)]
 pub struct BlipHooks {
-    labels_attempted: AtomicBool,
+    register_attempted: AtomicBool,
+    style_chain_ready: AtomicBool,
     styles_attempted: AtomicBool,
     styles_ready: AtomicBool,
     labels_ready: AtomicBool,
@@ -351,16 +374,20 @@ impl BlipHooks {
             && host.title_image_size() == TITLE_BUILD_IMAGE_SIZE
     }
 
-    /// Installs the 16-byte `text_lookup` detour during `register()` (before title threads start
-    /// executing) to avoid patching a multi-qword prologue concurrently with live threads.
-    pub fn install_label_detour(&self, host: &Host) {
-        if self.labels_attempted.swap(true, Ordering::AcqRel) {
+    /// Performs all title code-page detour installations during `register()` (before title threads
+    /// begin executing):
+    /// - `text_lookup` (16-byte prologue, active immediately)
+    /// - `map_set_lookup` (5-byte prologue, no VISE ordering dependency)
+    /// - `map_style_search` pass-through anchor (establishes the PengVIn chain so the active link
+    ///   can be prepended on the first `tick()` via an atomic `head_slot` update only)
+    pub fn install_register_detours(&self, host: &Host) {
+        if self.register_attempted.swap(true, Ordering::AcqRel) {
             return;
         }
         if !Self::is_supported_build(host) {
             host.log(
                 LogLevel::Warn,
-                "custom blip labels skipped: unsupported title build (expected 1.0.2.1)",
+                "custom blip styles/labels skipped: unsupported title build (expected 1.0.2.1)",
             );
             return;
         }
@@ -368,12 +395,22 @@ impl BlipHooks {
         if base == 0 {
             host.log(
                 LogLevel::Warn,
-                "custom blip labels skipped: title_base is 0",
+                "custom blip styles/labels skipped: title_base is 0",
             );
             return;
         }
 
+        MAP_STYLE_TABLE_PTR.store(base + MAP_STYLE_TABLE_RVA, Ordering::Release);
+        let colour_vtable = (base + MAP_COLOUR_VTABLE_RVA) as *const c_void;
+        let _ = STYLES.get_or_init(|| StyleBundle {
+            white: build_style(colour_vtable, RGB_WHITE),
+            red: build_style(colour_vtable, RGB_RED),
+        });
+
         let detours = &host.raw().detours;
+        let mut h = DetourHandles::default();
+
+        // 1. Hover text label detour.
         match install_detour(
             detours,
             base + TEXT_LOOKUP_RVA,
@@ -382,9 +419,7 @@ impl BlipHooks {
             &TEXT_LOOKUP_ORIG,
         ) {
             Ok(h_text) => {
-                if let Ok(mut guard) = self.handles.lock() {
-                    guard.text_lookup = Some(h_text);
-                }
+                h.text_lookup = Some(h_text);
                 LABELS_ACTIVE.store(true, Ordering::Release);
                 self.labels_ready.store(true, Ordering::Release);
                 host.log(
@@ -401,93 +436,103 @@ impl BlipHooks {
                 );
             }
         }
-    }
 
-    /// Installs the `<= 8`-byte map style detours (`map_style_search` and `map_set_lookup`) once
-    /// on the first script tick (after all mods have finished `register()`), so our links sit
-    /// ahead of VISE's non-forwarding search hook when VISE is also enabled.
-    pub fn ensure_style_detours_installed(&self, host: &Host) -> bool {
-        if self.styles_attempted.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-
-        if !Self::is_supported_build(host) {
-            host.log(
-                LogLevel::Warn,
-                "custom blip styles skipped: unsupported title build (expected 1.0.2.1)",
-            );
-            return false;
-        }
-
-        let base = host.title_base();
-        if base == 0 {
-            host.log(
-                LogLevel::Warn,
-                "custom blip styles skipped: title_base is 0",
-            );
-            return false;
-        }
-
-        MAP_STYLE_TABLE_PTR.store(base + MAP_STYLE_TABLE_RVA, Ordering::Release);
-        let colour_vtable = (base + MAP_COLOUR_VTABLE_RVA) as *const c_void;
-        let _ = STYLES.get_or_init(|| StyleBundle {
-            white: build_style(colour_vtable, RGB_WHITE),
-            red: build_style(colour_vtable, RGB_RED),
-        });
-
-        let detours = &host.raw().detours;
-        let search_res = install_detour(
+        // 2. Map style filter-set detour + pass-through anchor on `map_style_search`.
+        let set_res = install_detour(
             detours,
-            base + MAP_STYLE_SEARCH_RVA,
-            &MAP_STYLE_SEARCH_PROLOGUE,
-            map_style_search_detour as *const () as usize,
-            &MAP_STYLE_SEARCH_ORIG,
+            base + MAP_SET_LOOKUP_RVA,
+            &MAP_SET_LOOKUP_PROLOGUE,
+            map_set_lookup_detour as *const () as usize,
+            &MAP_SET_LOOKUP_ORIG,
         );
-        let set_res = if search_res.is_ok() {
+        let anchor_res = if set_res.is_ok() {
             install_detour(
                 detours,
-                base + MAP_SET_LOOKUP_RVA,
-                &MAP_SET_LOOKUP_PROLOGUE,
-                map_set_lookup_detour as *const () as usize,
-                &MAP_SET_LOOKUP_ORIG,
+                base + MAP_STYLE_SEARCH_RVA,
+                &MAP_STYLE_SEARCH_PROLOGUE,
+                map_style_search_anchor_detour as *const () as usize,
+                &MAP_STYLE_SEARCH_ANCHOR_ORIG,
             )
         } else {
             Err(0)
         };
 
-        match (search_res, set_res) {
-            (Ok(h_search), Ok(h_set)) => {
-                if let Ok(mut guard) = self.handles.lock() {
-                    guard.style_search = Some(h_search);
-                    guard.set_lookup = Some(h_set);
+        match (set_res, anchor_res) {
+            (Ok(h_set), Ok(h_anchor)) => {
+                h.set_lookup = Some(h_set);
+                h.style_search_anchor = Some(h_anchor);
+                self.style_chain_ready.store(true, Ordering::Release);
+            }
+            (Ok(h_set), Err(rc)) => {
+                unsafe {
+                    let _ = (detours.remove)(detours.ctx, h_set);
                 }
-                STYLES_ACTIVE.store(true, Ordering::Release);
-                self.styles_ready.store(true, Ordering::Release);
                 host.log(
-                    LogLevel::Info,
+                    LogLevel::Warn,
                     &format!(
-                        "installed built-in blip style detours: white={STYLE_AMBIENT_WHITE:#010x} red={STYLE_INTERACTIVE_RED:#010x}"
+                        "custom blip styles inactive: map_style_search anchor failed (code={rc}); using stock blip styles"
                     ),
                 );
-                true
             }
-            (Ok(h_search), Err(rc)) => {
-                unsafe {
-                    let _ = (detours.remove)(detours.ctx, h_search);
-                }
+            (Err(rc), _) => {
                 host.log(
                     LogLevel::Warn,
                     &format!(
                         "custom blip styles inactive: map_set_lookup detour failed (code={rc}); using stock blip styles"
                     ),
                 );
-                false
             }
-            (Err(rc), _) => {
+        }
+
+        if let Ok(mut guard) = self.handles.lock() {
+            *guard = h;
+        }
+    }
+
+    /// Prepends the active `map_style_search_detour` link onto the already-established
+    /// `map_style_search` chain on the first script tick (after all mods have finished
+    /// `register()`). Because the chain was established in `register()`, this performs only an
+    /// atomic `head_slot` update with zero live code-page patching, placing our link ahead of
+    /// VISE's non-forwarding search hook when VISE is also enabled.
+    pub fn activate_style_detour(&self, host: &Host) -> bool {
+        if self.styles_attempted.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if !self.style_chain_ready.load(Ordering::Acquire) {
+            return false;
+        }
+        let base = host.title_base();
+        if base == 0 {
+            return false;
+        }
+
+        let detours = &host.raw().detours;
+        match install_detour(
+            detours,
+            base + MAP_STYLE_SEARCH_RVA,
+            &MAP_STYLE_SEARCH_PROLOGUE,
+            map_style_search_detour as *const () as usize,
+            &MAP_STYLE_SEARCH_ORIG,
+        ) {
+            Ok(h_search) => {
+                if let Ok(mut guard) = self.handles.lock() {
+                    guard.style_search = Some(h_search);
+                }
+                STYLES_ACTIVE.store(true, Ordering::Release);
+                self.styles_ready.store(true, Ordering::Release);
+                host.log(
+                    LogLevel::Info,
+                    &format!(
+                        "activated built-in blip style detours: white={STYLE_AMBIENT_WHITE:#010x} red={STYLE_INTERACTIVE_RED:#010x}"
+                    ),
+                );
+                true
+            }
+            Err(rc) => {
                 host.log(
                     LogLevel::Warn,
                     &format!(
-                        "custom blip styles inactive: map_style_search detour failed (code={rc}); using stock blip styles"
+                        "custom blip styles inactive: map_style_search link failed (code={rc}); using stock blip styles"
                     ),
                 );
                 false
@@ -503,12 +548,17 @@ impl BlipHooks {
         self.labels_ready.store(false, Ordering::Release);
         let detours = &host.raw().detours;
         if let Ok(mut guard) = self.handles.lock() {
-            if let Some(h) = guard.set_lookup.take() {
+            if let Some(h) = guard.style_search.take() {
                 unsafe {
                     let _ = (detours.remove)(detours.ctx, h);
                 }
             }
-            if let Some(h) = guard.style_search.take() {
+            if let Some(h) = guard.style_search_anchor.take() {
+                unsafe {
+                    let _ = (detours.remove)(detours.ctx, h);
+                }
+            }
+            if let Some(h) = guard.set_lookup.take() {
                 unsafe {
                     let _ = (detours.remove)(detours.ctx, h);
                 }

@@ -166,12 +166,12 @@ pub unsafe fn get_script_area_position(natives: &Natives, area_handle: u64) -> O
     is_finite_pos(pos).then_some(pos)
 }
 
-/// Returns an entity's current world coordinates.
+/// Returns an entity's current world coordinates, or `None` if the entity no longer exists.
 ///
 /// # Safety
 /// Must be called on the title's script thread.
 pub unsafe fn get_entity_coords(natives: &Natives, entity: EntityHandle) -> Option<[f32; 3]> {
-    if !is_valid_entity(entity) {
+    if !unsafe { does_entity_exist(natives, entity) } {
         return None;
     }
     let cells = unsafe { natives.call::<2>(H_GET_ENTITY_COORDS, &[entity[0], entity[1], 1])? };

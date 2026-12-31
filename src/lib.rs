@@ -68,7 +68,7 @@ enum QueuedEvent {
     Signal(PendingSignal),
     InstanceDestroyed(u32),
     InstanceOutcome(u32),
-    ForcedEventClear { key: u64, thread_id: u32 },
+    ForcedEventClear { key: u32, thread_id: u32 },
 }
 
 /// Hard-bounded event queue that coalesces duplicate teardowns and records an overflow flag
@@ -574,7 +574,7 @@ impl EncounterRadar {
         }
 
         if matches!(hash, H_CLEAR_FORCED_EVENT | H_CLEAR_FORCED_EVENT_SITE_STATE) {
-            let key = args.first().copied().unwrap_or(0);
+            let key = args.first().copied().unwrap_or(0) as u32;
             if key != 0 || caller.thread_id != 0 {
                 self.push_event(QueuedEvent::ForcedEventClear {
                     key,
@@ -840,7 +840,7 @@ impl EncounterRadar {
         }
 
         let forced_event_key = if source == SignalSource::ForcedEvent {
-            args.first().copied().unwrap_or(0)
+            args.first().copied().unwrap_or(0) as u32
         } else {
             0
         };
@@ -1092,8 +1092,9 @@ impl NativeMod for EncounterRadar {
             .default_key(KeyChord::new(VK_F10, MOD_SHIFT))
             .on_trigger(on_test_action, user);
 
-        // Install the 16-byte `text_lookup` detour during `register()` before title threads run.
-        self.blip_hooks.install_label_detour(&host);
+        // Install all title code-page detours (`text_lookup`, `map_set_lookup`, and the
+        // `map_style_search` chain anchor) during `register()` before title threads execute.
+        self.blip_hooks.install_register_detours(&host);
 
         // Install ABI v1.6 native watches now that `self` has a stable heap address.
         let installed = install_watches(host, on_native_post, user);
@@ -1121,9 +1122,9 @@ impl NativeMod for EncounterRadar {
     }
 
     fn tick(&self, frame: u32, dt: f64, player_ready: bool) {
-        // Install the `<= 8`-byte map style detours on the first tick (after all mods have
-        // completed `register()`), so our links sit ahead of VISE's non-forwarding search hook.
-        self.blip_hooks.ensure_style_detours_installed(&self.host);
+        // Prepend the active `map_style_search` link onto the already-established chain on the
+        // first tick (atomic `head_slot` update only, ahead of VISE's non-forwarding search hook).
+        self.blip_hooks.activate_style_detour(&self.host);
 
         let natives = self.host.natives();
 
@@ -1708,7 +1709,7 @@ mod tests {
         source: SignalSource,
         thread_id: u32,
         instance_id: u32,
-        forced_event_key: u64,
+        forced_event_key: u32,
     ) -> PendingSignal {
         PendingSignal {
             source,
