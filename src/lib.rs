@@ -86,6 +86,7 @@ struct EncounterRadar {
     add_map_marker: AtomicBool,
     blip_scale_bits: AtomicU64,
     auto_waypoint: AtomicBool,
+    marker_timeout_enabled: AtomicBool,
     marker_ttl_secs: AtomicI64,
     ignore_missions: AtomicBool,
     debug_log: AtomicBool,
@@ -131,7 +132,11 @@ impl EncounterRadar {
     fn tracker_config(&self) -> TrackerConfig {
         TrackerConfig {
             max_range_m: f64::from_bits(self.max_range_bits.load(Ordering::Acquire)) as f32,
-            marker_ttl_secs: self.marker_ttl_secs.load(Ordering::Acquire).max(0) as f64,
+            marker_ttl_secs: if self.marker_timeout_enabled.load(Ordering::Acquire) {
+                self.marker_ttl_secs.load(Ordering::Acquire).max(0) as f64
+            } else {
+                0.0
+            },
             ignore_missions: self.ignore_missions.load(Ordering::Acquire),
         }
     }
@@ -722,6 +727,7 @@ impl NativeMod for EncounterRadar {
             add_map_marker: AtomicBool::new(true),
             blip_scale_bits: AtomicU64::new(1.15_f64.to_bits()),
             auto_waypoint: AtomicBool::new(false),
+            marker_timeout_enabled: AtomicBool::new(true),
             marker_ttl_secs: AtomicI64::new(300),
             ignore_missions: AtomicBool::new(true),
             debug_log: AtomicBool::new(false),
@@ -854,12 +860,24 @@ impl NativeMod for EncounterRadar {
                 .store(cfg.get_bool(id), Ordering::Release);
         }
 
+        if let Some(id) = cfg.register_bool(
+            "marker_timeout_enabled",
+            "Enable Marker Timeout",
+            "Automatically removes untracked encounter markers after the timeout below. Disable to keep markers until out of range.",
+            true,
+            Some(on_marker_timeout_enabled_change),
+            user,
+        ) {
+            self.marker_timeout_enabled
+                .store(cfg.get_bool(id), Ordering::Release);
+        }
+
         if let Some(id) = cfg.register_int(
             "marker_ttl_secs",
             "Marker Timeout (sec)",
-            "Fallback lifetime in seconds for untracked encounters (0 = disabled).",
+            "Fallback lifetime in seconds for untracked encounters when Marker Timeout is enabled.",
             300,
-            0,
+            30,
             900,
             30,
             Some(on_marker_ttl_change),
@@ -1488,6 +1506,12 @@ unsafe extern "C" fn on_blip_scale_change(user: usize, _: ConfigId, v: f64) {
 
 unsafe extern "C" fn on_auto_waypoint_change(user: usize, _: ConfigId, v: bool) {
     with_mod(user, |m| m.auto_waypoint.store(v, Ordering::Release));
+}
+
+unsafe extern "C" fn on_marker_timeout_enabled_change(user: usize, _: ConfigId, v: bool) {
+    with_mod(user, |m| {
+        m.marker_timeout_enabled.store(v, Ordering::Release)
+    });
 }
 
 unsafe extern "C" fn on_marker_ttl_change(user: usize, _: ConfigId, v: i64) {
