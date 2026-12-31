@@ -38,8 +38,9 @@ All settings are live-editable under **Pause → Settings → PengVIn → Mods �
 ## Installation
 
 ### From PengVIn Mod Browser / Source
-1. Install **VISE** and **Encounter Radar** from **PengVIn Launcher → Mods** (or add this repository under **Sources**).
-2. Copy [`vise/encounter_radar_styles.luau`](vise/encounter_radar_styles.luau) into `<your-mods-folder>/vise/scripts/`.
+1. Install and enable **VISE** and **Encounter Radar** from **PengVIn Launcher → Mods** (or add this repository under **Sources**).
+
+The companion VISE script (`encounter_radar_styles.luau`) is embedded in the mod and installed automatically into `<your-mods-folder>/vise/scripts/` on first launch. (If custom white/red dot colors don't appear on that very first launch, restart once so VISE loads the newly written script.)
 
 ### Manual Build
 
@@ -50,8 +51,7 @@ cargo build --release --locked
 ```
 
 1. Copy `target/release/libencounter_radar.so`, `mod.toml`, `icon.svg`, and `README.md` into `<your-mods-folder>/encounter-radar/`.
-2. Copy `vise/encounter_radar_styles.luau` into `<your-mods-folder>/vise/scripts/`.
-3. Enable **VISE** and **Encounter Radar** in **PengVIn Launcher → Mods**.
+2. Enable **VISE** and **Encounter Radar** in **PengVIn Launcher → Mods**.
 
 ## License
 

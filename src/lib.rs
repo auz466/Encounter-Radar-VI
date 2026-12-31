@@ -53,6 +53,9 @@ const POLL_INTERVAL_FRAMES: u32 = 15;
 const TOPIC_VISE_STYLES: &str = "encounter_radar:styles";
 /// Cross-mod event topic emitted by `encounter-radar` to request custom style hashes from VISE.
 const TOPIC_VISE_STYLES_ASK: &str = "encounter_radar:styles_ask";
+/// Embedded VISE companion script auto-installed into `<mods>/vise/scripts/`.
+const VISE_STYLES_SCRIPT: &str = include_str!("../vise/encounter_radar_styles.luau");
+const VISE_STYLES_FILENAME: &str = "encounter_radar_styles.luau";
 
 /// Candidate script instance observed in `_TRY_BEGIN_SCRIPT_INSTANCE_FOR_GUID` while awaiting
 /// `_SET_INSTANCE_INITIALIZED`.
@@ -940,6 +943,9 @@ impl NativeMod for EncounterRadar {
             *guard = installed;
         }
 
+        // Auto-install or update the embedded VISE companion script so launcher install is one step.
+        ensure_vise_script_installed(&host);
+
         // Subscribe to VISE companion custom blip styles and also check `vise.log` directly.
         if let Some(sub) = host
             .events()
@@ -1301,13 +1307,51 @@ struct ViseStyles {
     label_red: u32,
 }
 
-/// Resolves PengVIn's `vise.log` path (`$XDG_DATA_HOME` or `$HOME/.local/share`).
-fn vise_log_path() -> Option<PathBuf> {
+/// Resolves PengVIn's `mods` directory (`$XDG_DATA_HOME/PengVIn/mods` or `$HOME/.local/share/PengVIn/mods`).
+fn pengvin_mods_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(base.join("PengVIn/mods/.pengvin/logs/vise.log"))
+    Some(base.join("PengVIn/mods"))
+}
+
+/// Resolves PengVIn's `vise.log` path (`$XDG_DATA_HOME` or `$HOME/.local/share`).
+fn vise_log_path() -> Option<PathBuf> {
+    Some(pengvin_mods_dir()?.join(".pengvin/logs/vise.log"))
+}
+
+/// Writes the embedded VISE companion script into `<mods>/vise/scripts/` when missing or outdated.
+fn ensure_vise_script_installed(host: &Host) {
+    let Some(mods_dir) = pengvin_mods_dir() else {
+        return;
+    };
+    let scripts_dir = mods_dir.join("vise/scripts");
+    let dest = scripts_dir.join(VISE_STYLES_FILENAME);
+    match std::fs::read_to_string(&dest) {
+        Ok(existing) if existing == VISE_STYLES_SCRIPT => return,
+        _ => {}
+    }
+    if let Err(err) = std::fs::create_dir_all(&scripts_dir) {
+        host.log(
+            LogLevel::Warn,
+            &format!("failed to create {}: {err}", scripts_dir.display()),
+        );
+        return;
+    }
+    match std::fs::write(&dest, VISE_STYLES_SCRIPT) {
+        Ok(()) => host.log(
+            LogLevel::Info,
+            &format!(
+                "installed VISE companion script to {} (restart or reload VISE if custom dot colors are not active yet)",
+                dest.display()
+            ),
+        ),
+        Err(err) => host.log(
+            LogLevel::Warn,
+            &format!("failed to write {}: {err}", dest.display()),
+        ),
+    }
 }
 
 /// Parses the latest `encounter_radar_styles: registered white=0x... red=0x... label_white=0x... label_red=0x...` line.
