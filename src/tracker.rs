@@ -245,6 +245,8 @@ impl EncounterTracker {
             }
             if !source.is_script_instance()
                 && !enc.source.is_script_instance()
+                && enc.source != SignalSource::ScriptArea
+                && !enc.source.is_test()
                 && enc.thread_id == 0
                 && thread_id != 0
             {
@@ -523,8 +525,12 @@ impl EncounterTracker {
                 match entity_pos(ent) {
                     Some(p) => enc.pos = p,
                     None => {
-                        // Entity despawned; fall back to coords or expire if thread also ended.
+                        // Entity despawned; clear thread tracking for SonarEntity so fallback TTL
+                        // can retire the marker even if the caller thread stays alive.
                         enc.entity = None;
+                        if enc.source == SignalSource::SonarEntity {
+                            enc.thread_id = 0;
+                        }
                     }
                 }
             }
@@ -1486,7 +1492,26 @@ mod tests {
                 moved: true,
             }
         );
-        // Must NOT copy the shared manager thread_id onto the ScriptArea encounter.
+        // Neither a ScriptInstance nor a nearby SonarCoords on a long-lived thread may copy
+        // `thread_id` onto the ScriptArea encounter.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::SonarCoords,
+                [155.0, 0.0, 10.0],
+                None,
+                12,
+                0,
+                0,
+                0,
+                0x1234,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Updated {
+                idx: 0,
+                moved: true,
+            }
+        );
         assert_eq!(tracker.encounters()[0].thread_id, 0);
         assert_eq!(tracker.encounters()[0].instance_id, 0);
 

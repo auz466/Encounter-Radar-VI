@@ -83,7 +83,7 @@ pub const H_GET_HASH_OF_THIS_SCRIPT_NAME: u64 = 0xA3D9_B69F_43D3_6D80;
 /// `SCRIPT::IS_THREAD_ACTIVE` (`(i32 thread_id, BOOL include_exiting_or_paused) -> BOOL`, 2 cells).
 pub const H_IS_THREAD_ACTIVE: u64 = 0x2705_9BE8_B916_51C9;
 
-/// Binary-verified title 1.0.2.1 fallback blip styles (used if VISE GameUI styles are unavailable).
+/// Binary-verified title 1.0.2.1 fallback blip styles (used if built-in ABI v1.6 blip detours are unavailable).
 pub const BLIP_STYLE_WAYPOINT: u32 = 0x85C4_987B;
 pub const BLIP_STYLE_OBJECTIVE: u32 = 0x1857_A152;
 

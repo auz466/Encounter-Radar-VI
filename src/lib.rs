@@ -511,9 +511,6 @@ impl EncounterRadar {
         }
 
         if hash == H_GET_SCRIPT_AREA_POSITION {
-            if self.in_own_area_query.load(Ordering::Acquire) {
-                return;
-            }
             let ret_pos = if results.len() >= 2 {
                 let p = unpack_vec3([results[0], results[1]]);
                 is_plausible_world_pos(p).then_some(p)
@@ -624,6 +621,7 @@ impl EncounterRadar {
                 None
             };
             if valid_id
+                && from_guid_pos
                 && let Some(p) = pos
                 && let Ok(mut pending) = self.pending_instances.lock()
             {
