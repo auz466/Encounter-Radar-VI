@@ -9,7 +9,6 @@ pub enum SignalSource {
     SonarCoords,
     SonarEntity,
     ForcedEvent,
-    WorldEvent,
     ScriptInstance,
     MiniMission,
     ScriptArea,
@@ -23,11 +22,9 @@ impl SignalSource {
             Self::SonarCoords | Self::SonarEntity | Self::ScriptInstance | Self::Test => {
                 "Ambient Event"
             }
-            Self::MiniMission
-            | Self::ForcedEvent
-            | Self::WorldEvent
-            | Self::ScriptArea
-            | Self::TestRed => "Interactive Encounter",
+            Self::MiniMission | Self::ForcedEvent | Self::ScriptArea | Self::TestRed => {
+                "Interactive Encounter"
+            }
         }
     }
 
@@ -44,11 +41,7 @@ impl SignalSource {
     pub const fn is_major_event(self) -> bool {
         matches!(
             self,
-            Self::MiniMission
-                | Self::ForcedEvent
-                | Self::WorldEvent
-                | Self::ScriptArea
-                | Self::TestRed
+            Self::MiniMission | Self::ForcedEvent | Self::ScriptArea | Self::TestRed
         )
     }
 }
@@ -134,11 +127,18 @@ const MAX_ACTIVE: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngestOutcome {
     /// Brand-new encounter added and immediately confirmed; caller should create blip + notify.
-    Added(usize),
+    Added {
+        idx: usize,
+        evicted_blip: Option<BlipHandle>,
+    },
     /// Brand-new `ScriptInstance` queued for stabilization; do not alert until confirmed.
-    Pending(usize),
+    Pending {
+        idx: usize,
+        evicted_blip: Option<BlipHandle>,
+    },
     /// Existing encounter refreshed (same thread/instance or within dedup radius); no duplicate alert.
-    Updated(usize),
+    /// `moved` is `true` when the encounter's world position shifted by more than 1m.
+    Updated { idx: usize, moved: bool },
     /// Signal ignored (too far, story mission, on site cooldown, or invalid coords).
     Ignored,
 }
@@ -179,7 +179,7 @@ impl EncounterTracker {
         player_pos: [f32; 3],
         cfg: TrackerConfig,
     ) -> IngestOutcome {
-        if !pos.iter().all(|v| v.is_finite()) {
+        if !pos.iter().all(|v| v.is_finite()) || instance_id == u32::MAX {
             return IngestOutcome::Ignored;
         }
         if cfg.ignore_missions
@@ -196,6 +196,7 @@ impl EncounterTracker {
         // Deduplicate by instance_id first, then non-manager thread_id, then spatial proximity.
         if let Some(idx) = self.find_matching(instance_id, thread_id, pos) {
             let enc = &mut self.encounters[idx];
+            let moved = distance_2d(enc.pos, pos) > 1.0 || (enc.pos[2] - pos[2]).abs() > 1.0;
             enc.pos = pos;
             if entity.is_some_and(is_valid_entity) {
                 enc.entity = entity;
@@ -209,7 +210,7 @@ impl EncounterTracker {
             enc.teardown_pending = false;
             enc.grace_remaining_secs = None;
             enc.last_refresh_secs = enc.age_secs;
-            return IngestOutcome::Updated(idx);
+            return IngestOutcome::Updated { idx, moved };
         }
 
         // Suppress repeated re-pings at the same world site while on cooldown.
@@ -217,10 +218,14 @@ impl EncounterTracker {
             return IngestOutcome::Ignored;
         }
 
-        // Keep the list bounded by evicting the oldest entry if full.
-        if self.encounters.len() >= MAX_ACTIVE {
-            self.encounters.remove(0);
-        }
+        // Keep the list bounded by evicting the oldest entry if full, returning its blip handle
+        // so the script-thread caller can remove it cleanly.
+        let evicted_blip = if self.encounters.len() >= MAX_ACTIVE {
+            let evicted = self.encounters.remove(0);
+            (evicted.blip != 0).then_some(evicted.blip)
+        } else {
+            None
+        };
 
         let confirmed = !source.is_script_instance();
         let arrived = dist <= ARRIVAL_RADIUS_M;
@@ -243,9 +248,9 @@ impl EncounterTracker {
             if !source.is_test() {
                 self.record_site_cooldown(pos);
             }
-            IngestOutcome::Added(idx)
+            IngestOutcome::Added { idx, evicted_blip }
         } else {
-            IngestOutcome::Pending(idx)
+            IngestOutcome::Pending { idx, evicted_blip }
         }
     }
 
@@ -355,24 +360,31 @@ impl EncounterTracker {
     }
 
     /// Re-binds an already-confirmed `ScriptInstance` near `pos` to `new_instance_id` and cancels
-    /// any pending hand-off grace or teardown timer. Returns `true` if a confirmed encounter was re-bound.
-    pub fn rebind_confirmed_near(&mut self, new_instance_id: u32, pos: [f32; 3]) -> bool {
-        if new_instance_id == 0 || !pos.iter().all(|v| v.is_finite()) {
-            return false;
+    /// any pending hand-off grace or teardown timer. Returns `Some((idx, moved))` if a confirmed
+    /// encounter was re-bound.
+    pub fn rebind_confirmed_near(
+        &mut self,
+        new_instance_id: u32,
+        pos: [f32; 3],
+    ) -> Option<(usize, bool)> {
+        if new_instance_id == 0 || new_instance_id == u32::MAX || !pos.iter().all(|v| v.is_finite())
+        {
+            return None;
         }
-        if let Some(enc) = self.encounters.iter_mut().find(|e| {
+        if let Some((idx, enc)) = self.encounters.iter_mut().enumerate().find(|(_, e)| {
             e.confirmed
                 && e.source.is_script_instance()
                 && distance_2d(e.pos, pos) <= DEDUP_RADIUS_M
         }) {
+            let moved = distance_2d(enc.pos, pos) > 1.0 || (enc.pos[2] - pos[2]).abs() > 1.0;
             enc.instance_id = new_instance_id;
             enc.pos = pos;
             enc.teardown_pending = false;
             enc.grace_remaining_secs = None;
             enc.last_refresh_secs = enc.age_secs;
-            return true;
+            return Some((idx, moved));
         }
-        false
+        None
     }
 
     /// Removes non-instance encounters owned by `thread_id` (e.g. when `_CLEAR_FORCED_EVENT` fires),
@@ -471,7 +483,7 @@ impl EncounterTracker {
             if !enc.confirmed && enc.age_secs >= SCRIPT_INSTANCE_STABILIZE_SECS {
                 enc.confirmed = true;
                 newly_confirmed.push(idx);
-                if enc.source != SignalSource::Test {
+                if !enc.source.is_test() {
                     cooldown_positions.push(enc.pos);
                 }
             }
@@ -582,7 +594,13 @@ mod tests {
             player,
             cfg,
         );
-        assert_eq!(r1, IngestOutcome::Added(0));
+        assert_eq!(
+            r1,
+            IngestOutcome::Added {
+                idx: 0,
+                evicted_blip: None
+            }
+        );
 
         // Same thread, moved slightly -> Updated
         let r2 = tracker.ingest(
@@ -595,7 +613,13 @@ mod tests {
             player,
             cfg,
         );
-        assert_eq!(r2, IngestOutcome::Updated(0));
+        assert_eq!(
+            r2,
+            IngestOutcome::Updated {
+                idx: 0,
+                moved: true
+            }
+        );
         assert_eq!(tracker.encounters().len(), 1);
 
         // Different thread but within 35m -> Updated
@@ -609,7 +633,13 @@ mod tests {
             player,
             cfg,
         );
-        assert_eq!(r3, IngestOutcome::Updated(0));
+        assert_eq!(
+            r3,
+            IngestOutcome::Updated {
+                idx: 0,
+                moved: true
+            }
+        );
         assert_eq!(tracker.encounters().len(), 1);
     }
 
@@ -668,7 +698,10 @@ mod tests {
                 player,
                 cfg,
             ),
-            IngestOutcome::Added(0)
+            IngestOutcome::Added {
+                idx: 0,
+                evicted_blip: None,
+            }
         );
         tracker.encounters_mut()[0].blip = 9001;
 
@@ -696,7 +729,10 @@ mod tests {
                 player,
                 cfg,
             ),
-            IngestOutcome::Pending(0)
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
         );
         assert!(tracker.nearest(player).is_none());
 
@@ -749,7 +785,10 @@ mod tests {
                 player,
                 cfg,
             ),
-            IngestOutcome::Pending(0)
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
         );
         let (_, confirmed) = tracker.advance_and_prune(0.5, player, cfg, |_| true, |_| None);
         assert!(confirmed.is_empty());
@@ -775,7 +814,10 @@ mod tests {
                 player,
                 cfg,
             ),
-            IngestOutcome::Pending(0)
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
         );
         let (_, confirmed) = tracker.advance_and_prune(2.0, player, cfg, |_| true, |_| None);
         assert_eq!(confirmed, vec![0]);
@@ -787,7 +829,10 @@ mod tests {
         assert!(tracker.encounters()[0].teardown_pending);
 
         // Game retries at same site with new instance_id -> re-binds & clears teardown_pending.
-        assert!(tracker.rebind_confirmed_near(0x2303, site));
+        assert_eq!(
+            tracker.rebind_confirmed_near(0x2303, site),
+            Some((0, false))
+        );
         assert_eq!(tracker.encounters()[0].instance_id, 0x2303);
         assert!(!tracker.encounters()[0].teardown_pending);
         assert!(tracker.encounters()[0].grace_remaining_secs.is_none());
@@ -822,7 +867,10 @@ mod tests {
                 player_far,
                 cfg,
             ),
-            IngestOutcome::Pending(0)
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
         );
         let _ = tracker.advance_and_prune(2.0, player_far, cfg, |_| true, |_| None);
         tracker.encounters_mut()[0].blip = 79362;
@@ -859,7 +907,10 @@ mod tests {
                 player,
                 cfg,
             ),
-            IngestOutcome::Pending(0)
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
         );
         // Untracked ScriptArea (thread_id=0)
         assert_eq!(
@@ -873,7 +924,10 @@ mod tests {
                 player,
                 cfg,
             ),
-            IngestOutcome::Added(1)
+            IngestOutcome::Added {
+                idx: 1,
+                evicted_blip: None,
+            }
         );
         tracker.encounters_mut()[0].blip = 1001;
         tracker.encounters_mut()[1].blip = 1002;
@@ -904,7 +958,10 @@ mod tests {
                 player,
                 cfg,
             ),
-            IngestOutcome::Added(0)
+            IngestOutcome::Added {
+                idx: 0,
+                evicted_blip: None,
+            }
         );
         tracker.encounters_mut()[0].blip = 2002;
 
@@ -918,5 +975,161 @@ mod tests {
         let (stale2, _) = tracker.advance_and_prune(1.0, far_player, cfg, |_| true, |_| None);
         assert_eq!(stale2, vec![2002]);
         assert!(tracker.encounters().is_empty());
+    }
+
+    #[test]
+    fn capacity_eviction_returns_oldest_blip_handle() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let mut cfg = default_cfg();
+        cfg.max_range_m = 5_000.0;
+
+        for i in 0..MAX_ACTIVE {
+            let x = (i as f32 + 1.0) * 100.0;
+            let outcome = tracker.ingest(
+                SignalSource::ForcedEvent,
+                [x, 0.0, 10.0],
+                None,
+                100 + i as u32,
+                0,
+                0x1111,
+                player,
+                cfg,
+            );
+            assert_eq!(
+                outcome,
+                IngestOutcome::Added {
+                    idx: i,
+                    evicted_blip: None,
+                }
+            );
+            tracker.encounters_mut()[i].blip = 5000 + i as i32;
+        }
+
+        // Inserting one more evicts index 0 and returns its blip handle (5000).
+        let outcome = tracker.ingest(
+            SignalSource::ForcedEvent,
+            [3_000.0, 0.0, 10.0],
+            None,
+            999,
+            0,
+            0x1111,
+            player,
+            cfg,
+        );
+        assert_eq!(
+            outcome,
+            IngestOutcome::Added {
+                idx: MAX_ACTIVE - 1,
+                evicted_blip: Some(5000),
+            }
+        );
+        assert_eq!(tracker.encounters().len(), MAX_ACTIVE);
+        assert_eq!(tracker.encounters()[0].blip, 5001);
+    }
+
+    #[test]
+    fn same_tick_init_then_destroy_or_outcome_never_confirms() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        // Case 1: init followed immediately by destroy in the same tick.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [120.0, 0.0, 10.0],
+                None,
+                6,
+                0x4101,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        assert!(tracker.on_instance_destroyed(0x4101).is_empty());
+        assert!(tracker.encounters().is_empty());
+
+        // Case 2: init followed immediately by outcome in the same tick.
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::MiniMission,
+                [220.0, 0.0, 10.0],
+                None,
+                6,
+                0x4102,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        assert!(tracker.remove_by_instance(0x4102).is_empty());
+        assert!(tracker.encounters().is_empty());
+
+        // Advancing past stabilization produces no phantom confirmations.
+        let (stale, confirmed) = tracker.advance_and_prune(3.0, player, cfg, |_| true, |_| None);
+        assert!(stale.is_empty());
+        assert!(confirmed.is_empty());
+    }
+
+    #[test]
+    fn rebind_rejects_sentinel_handle_and_tracks_position_move() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+        let site = [180.0, 0.0, 10.0];
+
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                site,
+                None,
+                6,
+                0x5001,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        let (_, confirmed) = tracker.advance_and_prune(2.0, player, cfg, |_| true, |_| None);
+        assert_eq!(confirmed, vec![0]);
+
+        // Sentinel 0xFFFF_FFFF must be rejected by both rebind and ingest.
+        assert_eq!(tracker.rebind_confirmed_near(u32::MAX, site), None);
+        assert_eq!(tracker.encounters()[0].instance_id, 0x5001);
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [260.0, 0.0, 10.0],
+                None,
+                6,
+                u32::MAX,
+                0x5b5eeffe,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Ignored
+        );
+
+        // Valid rebind with a shifted position reports moved=true.
+        let moved_site = [185.0, 0.0, 10.0];
+        assert_eq!(
+            tracker.rebind_confirmed_near(0x5002, moved_site),
+            Some((0, true))
+        );
+        assert_eq!(tracker.encounters()[0].instance_id, 0x5002);
+        assert_eq!(tracker.encounters()[0].pos, moved_site);
     }
 }

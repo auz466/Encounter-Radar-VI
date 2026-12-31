@@ -14,7 +14,7 @@ A native Linux mod for PengVIn (ABI v1.6) that watches the title's world-event, 
 - **Persistent Minimap & World-Map Markers**:
   - Places markers visible on both the minimap and the pause/world map.
   - **Arrival-aware teardown**: If the title's spawner instance hands off to the encounter's scripted sequence while you are still driving over, the marker stays alive until you arrive within 30m (then clears shortly after), leave despawn range, or hit the optional fallback timeout.
-  - **Custom VISE styles & hover labels** ([`vise/encounter_radar_styles.luau`](vise/encounter_radar_styles.luau)): Registers crisp custom white (`"Ambient Event"`) and red (`"Interactive Encounter"`) dot styles and map hover labels via VISE.
+  - **Custom VISE styles & hover labels**: Registers crisp custom white (`"Ambient Event"`) and red (`"Interactive Encounter"`) dot styles and map hover labels directly via VISE's native GameUI bridge (`vise.gameui.ready`) — no companion script files or extra setup required.
 - **Notifications & Top HUD Pill**:
   - Corner toast with encounter type, distance, and compass direction.
   - Live top-center HUD radar pill that automatically shifts below the title's top compass bar when it is visible.
@@ -29,6 +29,7 @@ All settings are live-editable under **Pause → Settings → PengVIn → Mods �
 - **Shift+F8**: Set GPS waypoint to the nearest active encounter.
 - **Shift+F9**: Clear all active encounter markers.
 - **Shift+F10**: Spawn test Ambient Event (40m N) and Interactive Encounter (90m N) markers.
+- *Note on default hotkeys:* `Shift+F8`, `Shift+F9`, and `Shift+F10` overlap with **VIUI** (and `Shift+F8` also overlaps with **ViceDrive** and **Uno com Escada**). All three bindings are live-rebindable in **Pause → Settings → PengVIn → Mods**.
 
 ## Requirements
 
@@ -39,8 +40,6 @@ All settings are live-editable under **Pause → Settings → PengVIn → Mods �
 
 ### From PengVIn Mod Browser / Source
 1. Install and enable **VISE** and **Encounter Radar** from **PengVIn Launcher → Mods** (or add this repository under **Sources**).
-
-The companion VISE script (`encounter_radar_styles.luau`) is embedded in the mod and installed automatically into `<your-mods-folder>/vise/scripts/` on first launch. (If custom white/red dot colors don't appear on that very first launch, restart once so VISE loads the newly written script.)
 
 ### Manual Build
 

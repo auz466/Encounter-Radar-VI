@@ -1,29 +1,27 @@
 //! Encounter Radar — Native PengVIn Mod (ABI v1.6)
 //!
-//! Watches GTA VI's radar sonar and forced world-event script natives via PengVIn's ABI v1.6
-//! `native_watch`, notifies the player (toast, live HUD radar pill, optional audio chime), and
-//! adds a persistent map marker (`MAP::BLIP_ADD_FOR_ENTITY` / `MAP::BLIP_ADD_FOR_COORDS`) so
-//! nearby random encounters are never missed.
+//! Watches the title's radar sonar, script-instance, and forced world-event script natives via
+//! PengVIn's ABI v1.6 `native_watch`, notifies the player (toast, live HUD radar pill, optional
+//! audio chime), and adds a persistent map marker (`MAP::BLIP_ADD_FOR_ENTITY` /
+//! `MAP::BLIP_ADD_FOR_COORDS`) with custom white/red styles and hover labels via VISE's native
+//! GameUI bridge (`vise.gameui.ready`).
 
 mod audio;
 mod natives;
 mod tracker;
+mod vise_ui;
 mod watcher;
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use pengvin_mod::actions::{ActionId, KeyChord};
 use pengvin_mod::config::ConfigId;
-use pengvin_mod::events::EVENT_EXCLUDE_SELF;
 use pengvin_mod::input::{MOD_SHIFT, VK_F8, VK_F9, VK_F10};
 use pengvin_mod::overlay::Overlay;
-use pengvin_mod::{Host, LogLevel, NativeMod, Utf8, declare_mod};
+use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
 use crate::natives::{
     BLIP_STYLE_OBJECTIVE, BLIP_STYLE_WAYPOINT, H_ADD_FORCED_EVENT_AT_COORDS, H_BLIP_ADD_FOR_COORDS,
@@ -31,8 +29,8 @@ use crate::natives::{
     H_DESTROY_SCRIPT_INSTANCE, H_GET_SCRIPT_AREA_POSITION, H_GET_TRANSFORM_POSITION_FROM_GUID,
     H_GET_WORLD_EVENTS_OF_AREA_DEFINITION, H_NOTIFY_PLAYER_OF_SCRIPT_AREA,
     H_RECORD_SCRIPT_INSTANCE_OUTCOME, H_SELECT_WORLD_EVENT_ASYNC, H_SET_INSTANCE_INITIALIZED,
-    H_SET_INSTANCE_OPTION_FLAG, H_SET_INSTANCE_STATE, H_SYNC_GET_PROPERTY_COORDS,
-    H_TRIGGER_SONAR_BLIP, H_TRIGGER_SONAR_BLIP_ON_ENTITY, H_TRY_BEGIN_SCRIPT_INSTANCE_FOR_GUID,
+    H_SET_INSTANCE_OPTION_FLAG, H_SET_INSTANCE_STATE, H_TRIGGER_SONAR_BLIP,
+    H_TRIGGER_SONAR_BLIP_ON_ENTITY, H_TRY_BEGIN_SCRIPT_INSTANCE_FOR_GUID,
     H_UPDATE_SCRIPT_INSTANCE_POSITION, add_blip_for_coords, add_blip_for_entity, does_blip_exist,
     get_entity_coords, get_script_area_position, is_thread_active, player_ped_id, remove_blip,
     set_blip_scale, set_blip_text_by_hash, set_waypoint, unpack_vec3,
@@ -41,21 +39,17 @@ use crate::tracker::{
     EncounterTracker, HudSnapshot, IngestOutcome, PendingSignal, SignalSource, TrackerConfig,
     cardinal_direction, distance_2d,
 };
+use crate::vise_ui::ViseUiBridge;
 use crate::watcher::{
-    current_caller_thread, extract_coords_with_memory, extract_entity_from_args, install_watches,
-    is_plausible_world_pos, preview_struct_words, read_compass_group_states, read_u64,
-    remove_watches,
+    current_caller_thread, extract_coord_native_pos, extract_coords_with_memory,
+    extract_entity_from_args, install_watches, is_plausible_world_pos, preview_struct_words,
+    read_compass_group_states, read_u32, remove_watches, watched_native_return_cells,
 };
 
 /// How often (in script frames) we poll active encounter lifecycles and refresh HUD distance.
 const POLL_INTERVAL_FRAMES: u32 = 15;
-/// Cross-mod event topic published by VISE's `encounter_radar_styles.luau` with custom style hashes.
-const TOPIC_VISE_STYLES: &str = "encounter_radar:styles";
-/// Cross-mod event topic emitted by `encounter-radar` to request custom style hashes from VISE.
-const TOPIC_VISE_STYLES_ASK: &str = "encounter_radar:styles_ask";
-/// Embedded VISE companion script auto-installed into `<mods>/vise/scripts/`.
-const VISE_STYLES_SCRIPT: &str = include_str!("../vise/encounter_radar_styles.luau");
-const VISE_STYLES_FILENAME: &str = "encounter_radar_styles.luau";
+/// Maximum number of queued watched-native events buffered between script ticks.
+const MAX_QUEUED_EVENTS: usize = 128;
 
 /// Candidate script instance observed in `_TRY_BEGIN_SCRIPT_INSTANCE_FOR_GUID` while awaiting
 /// `_SET_INSTANCE_INITIALIZED`.
@@ -66,12 +60,14 @@ struct PendingInstance {
     has_nonzero_state: bool,
 }
 
-/// Chronological script-instance lifecycle event queued from watched natives for `tick()`.
+/// Unified chronological event queue preserving exact callback ordering between signals and
+/// instance/thread teardowns within the same tick.
 #[derive(Clone, Copy, Debug)]
-enum InstanceEvent {
-    Rebind { instance_id: u32, pos: [f32; 3] },
-    Destroyed(u32),
-    Outcome(u32),
+enum QueuedEvent {
+    Signal(PendingSignal),
+    InstanceDestroyed(u32),
+    InstanceOutcome(u32),
+    ThreadClear(u32),
 }
 
 struct EncounterRadar {
@@ -91,6 +87,11 @@ struct EncounterRadar {
     ignore_missions: AtomicBool,
     debug_log: AtomicBool,
 
+    // Last reconciled setting values on the script thread (for live transition handling).
+    last_enabled: AtomicBool,
+    last_add_map_marker: AtomicBool,
+    last_blip_scale_bits: AtomicU64,
+
     // Pending actions requested from hotkeys / config buttons (executed on script tick).
     want_waypoint: AtomicBool,
     want_clear: AtomicBool,
@@ -100,15 +101,13 @@ struct EncounterRadar {
     in_own_blip_call: AtomicBool,
     in_own_area_query: AtomicBool,
     watches: Mutex<Vec<(&'static str, u64)>>,
-    pending_signals: Mutex<Vec<PendingSignal>>,
-    pending_thread_clears: Mutex<Vec<u32>>,
-    pending_instance_events: Mutex<Vec<InstanceEvent>>,
+    pending_events: Mutex<Vec<QueuedEvent>>,
     /// Cached `scrGuid -> Vec3` positions observed from `_GET_TRANSFORM_POSITION_FROM_GUID`.
     guid_positions: Mutex<HashMap<[u64; 2], [f32; 3]>>,
     /// Cached `area_id -> Vec3` positions observed from `MISC::_GET_SCRIPT_AREA_POSITION`.
     area_positions: Mutex<HashMap<u32, [f32; 3]>>,
     /// Candidate script instances created by `_TRY_BEGIN_SCRIPT_INSTANCE_FOR_GUID`, keyed by
-    /// low 32-bit `instance_id` (`*arg2[0]`). Promoted to a real encounter ONLY when
+    /// 4-byte `instance_id` (`*arg2`). Promoted to a real encounter ONLY when
     /// `MISC::_SET_INSTANCE_INITIALIZED` fires for a non-rejected `GuidPos` instance.
     pending_instances: Mutex<HashMap<u32, PendingInstance>>,
     /// Latest known player world position, updated each script tick.
@@ -116,14 +115,11 @@ struct EncounterRadar {
     tracker: Mutex<EncounterTracker>,
     hud: Mutex<HudSnapshot>,
     last_poll_frame: AtomicU32,
-    /// Custom blip style & hover label hashes published by VISE (`encounter_radar_styles.luau`).
-    custom_style_white: AtomicU32,
-    custom_style_red: AtomicU32,
-    custom_label_white: AtomicU32,
-    custom_label_red: AtomicU32,
-    style_event_sub: Mutex<Option<u64>>,
-    last_style_ask_frame: AtomicU32,
-    /// Whether GTA VI's top compass / radar bar (`HUD` group `0x58`) is currently visible.
+    /// Accumulated elapsed frame time (seconds) between lifecycle polls.
+    poll_accum_secs: Mutex<f64>,
+    /// Native VISE GameUI bridge for custom white/red blip styles and hover text labels.
+    vise_ui: ViseUiBridge,
+    /// Whether the title's top compass / radar bar (`HUD` group `0x58`) is currently visible.
     top_compass_visible: AtomicBool,
     last_compass_states: Mutex<Option<[u32; 3]>>,
 }
@@ -146,20 +142,33 @@ impl EncounterRadar {
     }
 
     fn blip_style_for(&self, source: SignalSource) -> u32 {
-        if source.is_major_event() {
-            let custom = self.custom_style_red.load(Ordering::Acquire);
-            if custom != 0 {
-                custom
-            } else {
-                BLIP_STYLE_OBJECTIVE
-            }
+        let custom = if source.is_major_event() {
+            self.vise_ui.style_red()
         } else {
-            let custom = self.custom_style_white.load(Ordering::Acquire);
-            if custom != 0 {
-                custom
-            } else {
-                BLIP_STYLE_WAYPOINT
-            }
+            self.vise_ui.style_white()
+        };
+        if custom != 0 {
+            custom
+        } else if source.is_major_event() {
+            BLIP_STYLE_OBJECTIVE
+        } else {
+            BLIP_STYLE_WAYPOINT
+        }
+    }
+
+    fn blip_label_for(&self, source: SignalSource) -> u32 {
+        if source.is_major_event() {
+            self.vise_ui.label_red()
+        } else {
+            self.vise_ui.label_white()
+        }
+    }
+
+    fn push_event(&self, ev: QueuedEvent) {
+        if let Ok(mut queue) = self.pending_events.lock()
+            && queue.len() < MAX_QUEUED_EVENTS
+        {
+            queue.push(ev);
         }
     }
 
@@ -189,11 +198,7 @@ impl EncounterRadar {
 
         if blip != 0 {
             let _ = unsafe { set_blip_scale(&natives, blip, self.blip_scale()) };
-            let label_hash = if source.is_major_event() {
-                self.custom_label_red.load(Ordering::Acquire)
-            } else {
-                self.custom_label_white.load(Ordering::Acquire)
-            };
+            let label_hash = self.blip_label_for(source);
             if label_hash != 0 {
                 let _ = unsafe { set_blip_text_by_hash(&natives, blip, label_hash) };
             }
@@ -209,56 +214,25 @@ impl EncounterRadar {
         blip
     }
 
-    fn on_vise_styles_event(&self, payload: &str) {
-        let styles = parse_vise_styles(payload);
-        self.apply_vise_styles(styles, "event");
-    }
-
-    fn apply_vise_styles(&self, s: ViseStyles, via: &str) {
-        if s.white != 0 {
-            self.custom_style_white.store(s.white, Ordering::Release);
-        }
-        if s.red != 0 {
-            self.custom_style_red.store(s.red, Ordering::Release);
-        }
-        if s.label_white != 0 {
-            self.custom_label_white
-                .store(s.label_white, Ordering::Release);
-        }
-        if s.label_red != 0 {
-            self.custom_label_red.store(s.label_red, Ordering::Release);
-        }
-        if s.white != 0 || s.red != 0 || s.label_white != 0 || s.label_red != 0 {
-            self.host.log(
-                LogLevel::Info,
-                &format!(
-                    "loaded VISE custom blip styles ({via}): white={:#010x} red={:#010x} label_white={:#010x} label_red={:#010x}",
-                    s.white, s.red, s.label_white, s.label_red
-                ),
-            );
-        }
-    }
-
-    fn try_load_vise_styles_from_log(&self) {
-        let Some(path) = vise_log_path() else {
-            return;
-        };
-        let Ok(mut file) = File::open(&path) else {
-            return;
-        };
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let start = len.saturating_sub(64 * 1024);
-        if file.seek(SeekFrom::Start(start)).is_err() {
+    /// Recreates blips for all confirmed encounters (e.g. when VISE styles finish registering late).
+    ///
+    /// # Safety
+    /// Must be called on the title's script thread.
+    unsafe fn refresh_all_markers(&self, natives: &pengvin_mod::hooks::Natives) {
+        if !self.add_map_marker.load(Ordering::Acquire) {
             return;
         }
-        let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
-            return;
-        }
-        let text = String::from_utf8_lossy(&buf);
-        let styles = parse_vise_log_styles(&text);
-        if styles.white != 0 && styles.red != 0 {
-            self.apply_vise_styles(styles, "vise.log");
+        if let Ok(mut tracker) = self.tracker.lock() {
+            for enc in tracker.encounters_mut() {
+                if !enc.confirmed {
+                    continue;
+                }
+                if enc.blip != 0 {
+                    unsafe { remove_blip(natives, enc.blip) };
+                    enc.blip = 0;
+                }
+                enc.blip = unsafe { self.create_marker(enc.source, enc.pos, enc.entity) };
+            }
         }
     }
 
@@ -278,29 +252,46 @@ impl EncounterRadar {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
+        let debug = self.debug_log.load(Ordering::Acquire);
+
+        // Fast-path skip for our own re-entrant calls and debug-only watches when debug_log is off.
+        if matches!(hash, H_BLIP_ADD_FOR_COORDS | H_BLIP_ADD_FOR_ENTITY) {
+            if !debug || self.in_own_blip_call.load(Ordering::Acquire) {
+                return;
+            }
+        } else if hash == H_GET_SCRIPT_AREA_POSITION {
+            if self.in_own_area_query.load(Ordering::Acquire) {
+                return;
+            }
+        } else if !debug
+            && matches!(
+                hash,
+                H_SELECT_WORLD_EVENT_ASYNC
+                    | H_GET_WORLD_EVENTS_OF_AREA_DEFINITION
+                    | H_SET_INSTANCE_OPTION_FLAG
+                    | H_UPDATE_SCRIPT_INSTANCE_POSITION
+            )
+        {
+            return;
+        }
+
         let natives = self.host.natives();
         let memory = self.host.memory();
         // SAFETY: `native_watch` post callbacks execute on the title's script thread.
         let caller = unsafe { current_caller_thread(&natives) };
-        let debug = self.debug_log.load(Ordering::Acquire);
         let player_pos = self.player_pos.lock().ok().and_then(|g| *g);
         let max_range = f64::from_bits(self.max_range_bits.load(Ordering::Acquire)) as f32;
 
         if matches!(hash, H_BLIP_ADD_FOR_COORDS | H_BLIP_ADD_FOR_ENTITY) {
-            if self.in_own_blip_call.load(Ordering::Acquire) {
-                return;
-            }
-            if debug {
-                let style = args.first().copied().unwrap_or(0) as u32;
-                let blip_out = results.first().copied().unwrap_or(0) as i32;
-                self.host.log(
-                    LogLevel::Info,
-                    &format!(
-                        "watch TitleBlip hash={hash:#x} style={style:#x} blip={blip_out} thread={} script={:#x}",
-                        caller.thread_id, caller.script_hash,
-                    ),
-                );
-            }
+            let style = args.first().copied().unwrap_or(0) as u32;
+            let blip_out = results.first().copied().unwrap_or(0) as i32;
+            self.host.log(
+                LogLevel::Info,
+                &format!(
+                    "watch TitleBlip hash={hash:#x} style={style:#x} blip={blip_out} thread={} script={:#x}",
+                    caller.thread_id, caller.script_hash,
+                ),
+            );
             return;
         }
 
@@ -309,8 +300,9 @@ impl EncounterRadar {
                 let instance_id = args.first().copied().unwrap_or(0) as u32;
                 let state = args.get(1).copied().unwrap_or(0) as u32;
                 // Script instances that transition to state!=0 before init (when paired with
-                // `from_guid_pos`) indicate mini-mission encounters like gang raids.
+                // `from_guid_pos`) indicate mini-mission encounters.
                 if instance_id != 0
+                    && instance_id != u32::MAX
                     && state != 0
                     && let Ok(mut pending) = self.pending_instances.lock()
                     && let Some(cand) = pending.get_mut(&instance_id)
@@ -333,7 +325,7 @@ impl EncounterRadar {
             return;
         }
 
-        // Cache `scrGuid -> Vec3` whenever the game resolves a transform position.
+        // Cache `scrGuid -> Vec3` whenever the title resolves a transform position.
         if hash == H_GET_TRANSFORM_POSITION_FROM_GUID {
             let ret_pos = if results.len() >= 2 {
                 let p = unpack_vec3([results[0], results[1]]);
@@ -372,9 +364,8 @@ impl EncounterRadar {
             return;
         }
 
-        if hash == H_GET_SCRIPT_AREA_POSITION || hash == H_SYNC_GET_PROPERTY_COORDS {
-            if hash == H_GET_SCRIPT_AREA_POSITION && self.in_own_area_query.load(Ordering::Acquire)
-            {
+        if hash == H_GET_SCRIPT_AREA_POSITION {
+            if self.in_own_area_query.load(Ordering::Acquire) {
                 return;
             }
             let ret_pos = if results.len() >= 2 {
@@ -383,8 +374,7 @@ impl EncounterRadar {
             } else {
                 None
             };
-            if hash == H_GET_SCRIPT_AREA_POSITION
-                && let Some(p) = ret_pos
+            if let Some(p) = ret_pos
                 && let Some(&raw_handle) = args.first()
                 && let area_id = raw_handle as u32
                 && area_id != 0
@@ -416,18 +406,16 @@ impl EncounterRadar {
             H_DESTROY_SCRIPT_INSTANCE | H_RECORD_SCRIPT_INSTANCE_OUTCOME
         ) {
             let instance_id = args.first().copied().unwrap_or(0) as u32;
-            if instance_id != 0 {
+            if instance_id != 0 && instance_id != u32::MAX {
                 if let Ok(mut pending) = self.pending_instances.lock() {
                     pending.remove(&instance_id);
                 }
-                if let Ok(mut events) = self.pending_instance_events.lock() {
-                    let ev = if hash == H_RECORD_SCRIPT_INSTANCE_OUTCOME {
-                        InstanceEvent::Outcome(instance_id)
-                    } else {
-                        InstanceEvent::Destroyed(instance_id)
-                    };
-                    events.push(ev);
-                }
+                let ev = if hash == H_RECORD_SCRIPT_INSTANCE_OUTCOME {
+                    QueuedEvent::InstanceOutcome(instance_id)
+                } else {
+                    QueuedEvent::InstanceDestroyed(instance_id)
+                };
+                self.push_event(ev);
             }
             if debug {
                 let arg0 = args.first().copied().unwrap_or(0);
@@ -443,10 +431,8 @@ impl EncounterRadar {
         }
 
         if matches!(hash, H_CLEAR_FORCED_EVENT | H_CLEAR_FORCED_EVENT_SITE_STATE) {
-            if caller.thread_id != 0
-                && let Ok(mut clears) = self.pending_thread_clears.lock()
-            {
-                clears.push(caller.thread_id);
+            if caller.thread_id != 0 {
+                self.push_event(QueuedEvent::ThreadClear(caller.thread_id));
             }
             if debug {
                 self.host.log(
@@ -460,13 +446,19 @@ impl EncounterRadar {
             return;
         }
 
-        // Speculative script instance creation: record candidate position keyed by `*arg2[0]`,
-        // but DO NOT alert until `MISC::_SET_INSTANCE_INITIALIZED` confirms it actually spawned!
+        // Speculative script instance creation: verify return status >= 5 and read the 4-byte
+        // handle from `*arg2`, rejecting `0` and `0xFFFF_FFFF`. Defer any rebinding or alerting
+        // until `MISC::_SET_INSTANCE_INITIALIZED` confirms the instance actually initialized.
         if hash == H_TRY_BEGIN_SCRIPT_INSTANCE_FOR_GUID {
-            let instance_id = args
-                .get(2)
-                .and_then(|&ptr| read_u64(&memory, ptr))
-                .map_or(0, |v| v as u32);
+            let status = results.first().copied().unwrap_or(0) as i32;
+            let instance_id = if status >= 5 {
+                args.get(2)
+                    .and_then(|&ptr| read_u32(&memory, ptr))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let valid_id = instance_id != 0 && instance_id != u32::MAX;
             let cached = (args.len() >= 2)
                 .then(|| {
                     self.guid_positions
@@ -476,38 +468,32 @@ impl EncounterRadar {
                 })
                 .flatten();
             let from_guid_pos = cached.is_some();
-            let pos =
-                cached.or_else(|| extract_coords_with_memory(&memory, args, player_pos, max_range));
-            if instance_id != 0
+            let pos = if valid_id {
+                cached.or_else(|| extract_coords_with_memory(&memory, args, player_pos, max_range))
+            } else {
+                None
+            };
+            if valid_id
                 && let Some(p) = pos
+                && let Ok(mut pending) = self.pending_instances.lock()
             {
-                if let Ok(mut pending) = self.pending_instances.lock() {
-                    if pending.len() > 128 {
-                        pending.clear();
-                    }
-                    pending.insert(
-                        instance_id,
-                        PendingInstance {
-                            pos: p,
-                            from_guid_pos,
-                            has_nonzero_state: false,
-                        },
-                    );
+                if pending.len() > 128 {
+                    pending.clear();
                 }
-                // If this is a GuidPos retry/hand-off at an already-marked site, notify the
-                // tracker so it can re-bind the live marker to `instance_id`.
-                if from_guid_pos && let Ok(mut events) = self.pending_instance_events.lock() {
-                    events.push(InstanceEvent::Rebind {
-                        instance_id,
+                pending.insert(
+                    instance_id,
+                    PendingInstance {
                         pos: p,
-                    });
-                }
+                        from_guid_pos,
+                        has_nonzero_state: false,
+                    },
+                );
             }
             if debug {
                 self.host.log(
                     LogLevel::Info,
                     &format!(
-                        "watch candidate instance_id={instance_id:#x} pos={pos:?} guid_pos={from_guid_pos} thread={} script={:#x}",
+                        "watch candidate status={status} instance_id={instance_id:#x} pos={pos:?} guid_pos={from_guid_pos} thread={} script={:#x}",
                         caller.thread_id, caller.script_hash,
                     ),
                 );
@@ -516,12 +502,9 @@ impl EncounterRadar {
         }
 
         // Real spawn confirmation: promote any pending candidate resolved via `GuidPos`.
-        // Note: real scripted encounters (e.g. gang raid / wounded man `0x3001`) can transition
-        // through `state=1` before `_SET_INSTANCE_INITIALIZED`, so we rely on `from_guid_pos`
-        // plus the 1.5s stabilization window rather than rejecting `state=1` on `GuidPos` spawns.
         if hash == H_SET_INSTANCE_INITIALIZED {
             let instance_id = args.first().copied().unwrap_or(0) as u32;
-            let cand = (instance_id != 0)
+            let cand = (instance_id != 0 && instance_id != u32::MAX)
                 .then(|| {
                     self.pending_instances
                         .lock()
@@ -540,22 +523,20 @@ impl EncounterRadar {
             }
             if let Some(c) = cand
                 && c.from_guid_pos
-                && let Ok(mut queue) = self.pending_signals.lock()
-                && queue.len() < 32
             {
                 let source = if c.has_nonzero_state {
                     SignalSource::MiniMission
                 } else {
                     SignalSource::ScriptInstance
                 };
-                queue.push(PendingSignal {
+                self.push_event(QueuedEvent::Signal(PendingSignal {
                     source,
                     pos: Some(c.pos),
                     entity: None,
                     thread_id: caller.thread_id,
                     instance_id,
                     script_hash: caller.script_hash,
-                });
+                }));
             }
             return;
         }
@@ -598,19 +579,48 @@ impl EncounterRadar {
                     ),
                 );
             }
-            if let Some(p) = pos
-                && let Ok(mut queue) = self.pending_signals.lock()
-                && queue.len() < 32
-            {
-                queue.push(PendingSignal {
+            if let Some(p) = pos {
+                self.push_event(QueuedEvent::Signal(PendingSignal {
                     source: SignalSource::ScriptArea,
                     pos: Some(p),
                     entity: None,
-                    // Manager thread (e.g. thread 6) is shared across world events; key by `area_id`.
+                    // Manager thread is shared across world events; key by `area_id`.
                     thread_id: 0,
                     instance_id: area_id,
                     script_hash: caller.script_hash,
-                });
+                }));
+            }
+            return;
+        }
+
+        // World-event query natives do not by themselves guarantee an encounter spawned; keep
+        // them debug-log-only to avoid false positives.
+        if matches!(
+            hash,
+            H_SELECT_WORLD_EVENT_ASYNC | H_GET_WORLD_EVENTS_OF_AREA_DEFINITION
+        ) {
+            if debug {
+                let preview: Vec<String> = args.iter().take(6).map(|a| format!("{a:#x}")).collect();
+                let extra = if hash == H_SELECT_WORLD_EVENT_ASYNC && args.len() >= 2 {
+                    preview_struct_words(&memory, args[1], 8)
+                        .map(|w| {
+                            let s: Vec<String> = w.iter().map(|v| format!("{v:#x}")).collect();
+                            format!(" *arg1=[{}]", s.join(", "))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.host.log(
+                    LogLevel::Info,
+                    &format!(
+                        "watch WorldEventQuery hash={hash:#x} argc={} args=[{}]{extra} thread={} script={:#x}",
+                        args.len(),
+                        preview.join(", "),
+                        caller.thread_id,
+                        caller.script_hash,
+                    ),
+                );
             }
             return;
         }
@@ -618,7 +628,8 @@ impl EncounterRadar {
         let (source, pos, entity) = match hash {
             H_TRIGGER_SONAR_BLIP => (
                 SignalSource::SonarCoords,
-                extract_coords_with_memory(&memory, args, player_pos, max_range),
+                extract_coord_native_pos(args)
+                    .or_else(|| extract_coords_with_memory(&memory, args, player_pos, max_range)),
                 None,
             ),
             H_TRIGGER_SONAR_BLIP_ON_ENTITY => {
@@ -631,17 +642,13 @@ impl EncounterRadar {
             }
             H_ADD_FORCED_EVENT_AT_COORDS => (
                 SignalSource::ForcedEvent,
-                extract_coords_with_memory(&memory, args, player_pos, max_range),
-                None,
-            ),
-            H_SELECT_WORLD_EVENT_ASYNC | H_GET_WORLD_EVENTS_OF_AREA_DEFINITION => (
-                SignalSource::WorldEvent,
-                extract_coords_with_memory(&memory, args, player_pos, max_range),
+                extract_coord_native_pos(args)
+                    .or_else(|| extract_coords_with_memory(&memory, args, player_pos, max_range)),
                 None,
             ),
             H_UPDATE_SCRIPT_INSTANCE_POSITION => {
                 // Only log position updates; never create a new `id=0x0` ScriptInstance encounter
-                // here (which would bypass the `GuidPos && !rejected_state` filter).
+                // here (which would bypass the `GuidPos` filter).
                 if debug {
                     let pos = extract_coords_with_memory(&memory, args, player_pos, max_range);
                     let preview: Vec<String> =
@@ -664,20 +671,10 @@ impl EncounterRadar {
 
         if debug {
             let preview: Vec<String> = args.iter().take(6).map(|a| format!("{a:#x}")).collect();
-            let extra = if hash == H_SELECT_WORLD_EVENT_ASYNC && args.len() >= 2 {
-                preview_struct_words(&memory, args[1], 8)
-                    .map(|w| {
-                        let s: Vec<String> = w.iter().map(|v| format!("{v:#x}")).collect();
-                        format!(" *arg1=[{}]", s.join(", "))
-                    })
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
             self.host.log(
                 LogLevel::Info,
                 &format!(
-                    "watch {source:?} hash={hash:#x} argc={} args=[{}]{extra} thread={} script={:#x} pos={pos:?} ent={entity:?}",
+                    "watch {source:?} hash={hash:#x} argc={} args=[{}] thread={} script={:#x} pos={pos:?} ent={entity:?}",
                     args.len(),
                     preview.join(", "),
                     caller.thread_id,
@@ -690,18 +687,14 @@ impl EncounterRadar {
             return;
         }
 
-        if let Ok(mut queue) = self.pending_signals.lock()
-            && queue.len() < 32
-        {
-            queue.push(PendingSignal {
-                source,
-                pos,
-                entity,
-                thread_id: caller.thread_id,
-                instance_id: 0,
-                script_hash: caller.script_hash,
-            });
-        }
+        self.push_event(QueuedEvent::Signal(PendingSignal {
+            source,
+            pos,
+            entity,
+            thread_id: caller.thread_id,
+            instance_id: 0,
+            script_hash: caller.script_hash,
+        }));
     }
 }
 
@@ -731,15 +724,16 @@ impl NativeMod for EncounterRadar {
             marker_ttl_secs: AtomicI64::new(300),
             ignore_missions: AtomicBool::new(true),
             debug_log: AtomicBool::new(false),
+            last_enabled: AtomicBool::new(true),
+            last_add_map_marker: AtomicBool::new(true),
+            last_blip_scale_bits: AtomicU64::new(1.15_f64.to_bits()),
             want_waypoint: AtomicBool::new(false),
             want_clear: AtomicBool::new(false),
             want_test: AtomicBool::new(false),
             in_own_blip_call: AtomicBool::new(false),
             in_own_area_query: AtomicBool::new(false),
             watches: Mutex::new(Vec::new()),
-            pending_signals: Mutex::new(Vec::new()),
-            pending_thread_clears: Mutex::new(Vec::new()),
-            pending_instance_events: Mutex::new(Vec::new()),
+            pending_events: Mutex::new(Vec::new()),
             guid_positions: Mutex::new(HashMap::new()),
             area_positions: Mutex::new(HashMap::new()),
             pending_instances: Mutex::new(HashMap::new()),
@@ -747,12 +741,8 @@ impl NativeMod for EncounterRadar {
             tracker: Mutex::new(EncounterTracker::new()),
             hud: Mutex::new(HudSnapshot::default()),
             last_poll_frame: AtomicU32::new(0),
-            custom_style_white: AtomicU32::new(0),
-            custom_style_red: AtomicU32::new(0),
-            custom_label_white: AtomicU32::new(0),
-            custom_label_red: AtomicU32::new(0),
-            style_event_sub: Mutex::new(None),
-            last_style_ask_frame: AtomicU32::new(0),
+            poll_accum_secs: Mutex::new(0.0),
+            vise_ui: ViseUiBridge::default(),
             top_compass_visible: AtomicBool::new(false),
             last_compass_states: Mutex::new(None),
         })
@@ -770,7 +760,9 @@ impl NativeMod for EncounterRadar {
             Some(on_enabled_change),
             user,
         ) {
-            self.enabled.store(cfg.get_bool(id), Ordering::Release);
+            let v = cfg.get_bool(id);
+            self.enabled.store(v, Ordering::Release);
+            self.last_enabled.store(v, Ordering::Release);
         }
 
         if let Some(id) = cfg.register_float(
@@ -829,8 +821,9 @@ impl NativeMod for EncounterRadar {
             Some(on_add_map_marker_change),
             user,
         ) {
-            self.add_map_marker
-                .store(cfg.get_bool(id), Ordering::Release);
+            let v = cfg.get_bool(id);
+            self.add_map_marker.store(v, Ordering::Release);
+            self.last_add_map_marker.store(v, Ordering::Release);
         }
 
         if let Some(id) = cfg.register_float(
@@ -844,8 +837,9 @@ impl NativeMod for EncounterRadar {
             Some(on_blip_scale_change),
             user,
         ) {
-            self.blip_scale_bits
-                .store(cfg.get_float(id).to_bits(), Ordering::Release);
+            let bits = cfg.get_float(id).to_bits();
+            self.blip_scale_bits.store(bits, Ordering::Release);
+            self.last_blip_scale_bits.store(bits, Ordering::Release);
         }
 
         if let Some(id) = cfg.register_bool(
@@ -913,7 +907,7 @@ impl NativeMod for EncounterRadar {
         let _ = cfg.register_button(
             "test_alert",
             "Test Encounter Alert",
-            "Spawns a test encounter notification and map marker 40m north of your character.",
+            "Spawns test encounter notifications and map markers north of your character.",
             on_test_alert_press,
             user,
         );
@@ -944,7 +938,7 @@ impl NativeMod for EncounterRadar {
         if installed.is_empty() {
             host.log(
                 LogLevel::Warn,
-                "no native watches could be installed (requires PengVIn ABI v1.6+ and GTA VI 1.0.2.1)",
+                "no native watches could be installed (requires PengVIn ABI v1.6+ and title build 1.0.2.1)",
             );
         } else {
             let names: Vec<&str> = installed.iter().map(|(n, _)| *n).collect();
@@ -961,31 +955,70 @@ impl NativeMod for EncounterRadar {
             *guard = installed;
         }
 
-        // Auto-install or update the embedded VISE companion script so launcher install is one step.
-        ensure_vise_script_installed(&host);
-
-        // Subscribe to VISE companion custom blip styles and also check `vise.log` directly.
-        if let Some(sub) = host
-            .events()
-            .subscribe(TOPIC_VISE_STYLES, on_vise_styles, user)
-            && let Ok(mut guard) = self.style_event_sub.lock()
-        {
-            *guard = Some(sub);
-        }
-        let _ = host
-            .events()
-            .emit(TOPIC_VISE_STYLES_ASK, "{}", EVENT_EXCLUDE_SELF);
-        self.try_load_vise_styles_from_log();
+        // Connect to VISE's native GameUI bridge for custom white/red blip styles and hover labels.
+        self.vise_ui.subscribe(&host);
 
         Ok(())
     }
 
     fn tick(&self, frame: u32, dt: f64, player_ready: bool) {
         if !player_ready {
+            if let Ok(mut evs) = self.pending_events.lock() {
+                evs.clear();
+            }
+            if let Ok(mut insts) = self.pending_instances.lock() {
+                insts.clear();
+            }
+            if let Ok(mut map) = self.guid_positions.lock() {
+                map.clear();
+            }
+            if let Ok(mut map) = self.area_positions.lock() {
+                map.clear();
+            }
+            if let Ok(mut tracker) = self.tracker.lock() {
+                // Drop stale session state without calling `remove_blip` on handles from a prior save.
+                let _ = tracker.clear_all();
+            }
+            if let Ok(mut hud) = self.hud.lock() {
+                *hud = HudSnapshot::default();
+            }
+            if let Ok(mut acc) = self.poll_accum_secs.lock() {
+                *acc = 0.0;
+            }
             return;
         }
 
         let natives = self.host.natives();
+
+        // 0. Reconcile `enabled` setting transitions: when disabled, clear pending/active
+        //    encounters, remove their blips, and suppress hotkeys and polling promotions.
+        if !self.enabled.load(Ordering::Acquire) {
+            self.want_waypoint.store(false, Ordering::Release);
+            self.want_test.store(false, Ordering::Release);
+            self.want_clear.store(false, Ordering::Release);
+            if let Ok(mut evs) = self.pending_events.lock() {
+                evs.clear();
+            }
+            if let Ok(mut insts) = self.pending_instances.lock() {
+                insts.clear();
+            }
+            if let Ok(mut acc) = self.poll_accum_secs.lock() {
+                *acc = 0.0;
+            }
+            let was_enabled = self.last_enabled.swap(false, Ordering::AcqRel);
+            if let Ok(mut tracker) = self.tracker.lock() {
+                let blips = tracker.clear_all();
+                for blip in blips {
+                    unsafe { remove_blip(&natives, blip) };
+                }
+            }
+            if was_enabled && let Ok(mut hud) = self.hud.lock() {
+                *hud = HudSnapshot::default();
+            }
+            return;
+        }
+        self.last_enabled.store(true, Ordering::Release);
+
         // SAFETY: `tick` runs on the title's script thread.
         let Some(player) = (unsafe { player_ped_id(&natives) }) else {
             return;
@@ -997,12 +1030,44 @@ impl NativeMod for EncounterRadar {
             *cached = Some(player_pos);
         }
 
-        // 0. If VISE custom blip styles haven't arrived yet, check `vise.log` periodically.
-        if self.custom_style_white.load(Ordering::Acquire) == 0 {
-            let last_ask = self.last_style_ask_frame.load(Ordering::Relaxed);
-            if frame.wrapping_sub(last_ask) >= 60 {
-                self.last_style_ask_frame.store(frame, Ordering::Relaxed);
-                self.try_load_vise_styles_from_log();
+        // Accumulate true elapsed time across variable-FPS frames.
+        if let Ok(mut acc) = self.poll_accum_secs.lock() {
+            *acc += dt.max(0.0);
+        }
+
+        // Reconcile `add_map_marker` and `blip_scale` live transitions on existing blips.
+        let add_marker = self.add_map_marker.load(Ordering::Acquire);
+        let prev_add_marker = self.last_add_map_marker.swap(add_marker, Ordering::AcqRel);
+        if prev_add_marker != add_marker
+            && let Ok(mut tracker) = self.tracker.lock()
+        {
+            if !add_marker {
+                for enc in tracker.encounters_mut() {
+                    if enc.blip != 0 {
+                        unsafe { remove_blip(&natives, enc.blip) };
+                        enc.blip = 0;
+                    }
+                }
+            } else {
+                for enc in tracker.encounters_mut() {
+                    if enc.confirmed && enc.blip == 0 {
+                        enc.blip = unsafe { self.create_marker(enc.source, enc.pos, enc.entity) };
+                    }
+                }
+            }
+        }
+
+        let scale_bits = self.blip_scale_bits.load(Ordering::Acquire);
+        let prev_scale_bits = self.last_blip_scale_bits.swap(scale_bits, Ordering::AcqRel);
+        if scale_bits != prev_scale_bits
+            && add_marker
+            && let Ok(mut tracker) = self.tracker.lock()
+        {
+            let scale = self.blip_scale();
+            for enc in tracker.encounters_mut() {
+                if enc.blip != 0 {
+                    let _ = unsafe { set_blip_scale(&natives, enc.blip, scale) };
+                }
             }
         }
 
@@ -1025,132 +1090,151 @@ impl NativeMod for EncounterRadar {
         // 2. Handle test button / hotkey: spawn white (40m N) and red (90m N) test markers.
         if self.want_test.swap(false, Ordering::AcqRel) {
             let tests = [(SignalSource::Test, 40.0), (SignalSource::TestRed, 90.0)];
-            if let Ok(mut q) = self.pending_signals.lock() {
-                for (source, dy) in tests {
-                    q.push(PendingSignal {
-                        source,
-                        pos: Some([player_pos[0], player_pos[1] + dy, player_pos[2]]),
-                        entity: None,
-                        thread_id: 0,
-                        instance_id: 0,
-                        script_hash: 0,
-                    });
-                }
+            for (source, dy) in tests {
+                self.push_event(QueuedEvent::Signal(PendingSignal {
+                    source,
+                    pos: Some([player_pos[0], player_pos[1] + dy, player_pos[2]]),
+                    entity: None,
+                    thread_id: 0,
+                    instance_id: 0,
+                    script_hash: 0,
+                }));
             }
         }
 
-        // 3. Process queued instance lifecycle events (`_DESTROY_SCRIPT_INSTANCE`,
-        //    `_RECORD_SCRIPT_INSTANCE_OUTCOME`, and `GuidPos` hand-off re-binds) plus forced-event
-        //    thread clears.
-        let instance_events: Vec<InstanceEvent> = self
-            .pending_instance_events
-            .lock()
-            .map(|mut v| std::mem::take(&mut *v))
-            .unwrap_or_default();
-        let thread_clears: Vec<u32> = self
-            .pending_thread_clears
-            .lock()
-            .map(|mut v| std::mem::take(&mut *v))
-            .unwrap_or_default();
-        if (!instance_events.is_empty() || !thread_clears.is_empty())
-            && let Ok(mut tracker) = self.tracker.lock()
-        {
-            for ev in instance_events {
-                match ev {
-                    InstanceEvent::Rebind { instance_id, pos } => {
-                        let _ = tracker.rebind_confirmed_near(instance_id, pos);
-                    }
-                    InstanceEvent::Destroyed(iid) => {
-                        for blip in tracker.on_instance_destroyed(iid) {
-                            unsafe { remove_blip(&natives, blip) };
-                        }
-                    }
-                    InstanceEvent::Outcome(iid) => {
-                        for blip in tracker.remove_by_instance(iid) {
-                            unsafe { remove_blip(&natives, blip) };
-                        }
-                    }
-                }
-            }
-            for tid in thread_clears {
-                for blip in tracker.remove_by_thread(tid) {
-                    unsafe { remove_blip(&natives, blip) };
-                }
-            }
-        }
-
-        // 4. Process newly captured encounter signals.
-        let signals: Vec<PendingSignal> = self
-            .pending_signals
+        // 3. Process unified chronological event queue so same-tick init + teardown preserves
+        //    exact callback ordering.
+        let events: Vec<QueuedEvent> = self
+            .pending_events
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default();
         let cfg = self.tracker_config();
-        if !signals.is_empty()
-            && self.enabled.load(Ordering::Acquire)
+        if !events.is_empty()
             && let Ok(mut tracker) = self.tracker.lock()
         {
-            for sig in signals {
-                let pos = sig
-                    .entity
-                    .and_then(|e| unsafe { get_entity_coords(&natives, e) })
-                    .or(sig.pos);
-                let Some(pos) = pos else { continue };
+            for ev in events {
+                match ev {
+                    QueuedEvent::InstanceDestroyed(iid) => {
+                        for blip in tracker.on_instance_destroyed(iid) {
+                            unsafe { remove_blip(&natives, blip) };
+                        }
+                    }
+                    QueuedEvent::InstanceOutcome(iid) => {
+                        for blip in tracker.remove_by_instance(iid) {
+                            unsafe { remove_blip(&natives, blip) };
+                        }
+                    }
+                    QueuedEvent::ThreadClear(tid) => {
+                        for blip in tracker.remove_by_thread(tid) {
+                            unsafe { remove_blip(&natives, blip) };
+                        }
+                    }
+                    QueuedEvent::Signal(sig) => {
+                        let pos = sig
+                            .entity
+                            .and_then(|e| unsafe { get_entity_coords(&natives, e) })
+                            .or(sig.pos);
+                        let Some(pos) = pos else { continue };
 
-                match tracker.ingest(
-                    sig.source,
-                    pos,
-                    sig.entity,
-                    sig.thread_id,
-                    sig.instance_id,
-                    sig.script_hash,
-                    player_pos,
-                    cfg,
-                ) {
-                    IngestOutcome::Added(idx) => {
-                        let blip = unsafe { self.create_marker(sig.source, pos, sig.entity) };
-                        if let Some(enc) = tracker.encounters_mut().get_mut(idx) {
-                            enc.blip = blip;
-                        }
-                        self.notify_spawn(sig.source, player_pos, pos);
-                        if self.auto_waypoint.load(Ordering::Acquire) {
-                            unsafe {
-                                let _ = set_waypoint(&natives, pos);
-                            }
-                        }
-                        self.host.log(
-                            LogLevel::Info,
-                            &format!(
-                                "encounter spawned: {:?} at ({:.1}, {:.1}, {:.1}) dist={:.0}m id={:#x} thread={} blip={}",
-                                sig.source,
-                                pos[0],
-                                pos[1],
-                                pos[2],
-                                distance_2d(player_pos, pos),
-                                sig.instance_id,
-                                sig.thread_id,
-                                blip
-                            ),
-                        );
-                    }
-                    IngestOutcome::Pending(_) => {}
-                    IngestOutcome::Updated(idx) => {
-                        // Ensure the marker still exists if the game cleared it (confirmed only).
-                        if let Some(enc) = tracker.encounters_mut().get_mut(idx)
-                            && enc.confirmed
-                            && self.add_map_marker.load(Ordering::Acquire)
-                            && (enc.blip == 0 || !unsafe { does_blip_exist(&natives, enc.blip) })
+                        // Confirmed replacement ScriptInstance at an existing marked site:
+                        // rebind after `_SET_INSTANCE_INITIALIZED` rather than speculatively,
+                        // while still respecting `ignore_missions`.
+                        let blocked_mission = cfg.ignore_missions
+                            && !sig.source.is_test()
+                            && crate::natives::is_story_mission_script(sig.script_hash);
+                        if !blocked_mission
+                            && sig.source.is_script_instance()
+                            && let Some((idx, moved)) =
+                                tracker.rebind_confirmed_near(sig.instance_id, pos)
                         {
-                            enc.blip =
-                                unsafe { self.create_marker(enc.source, enc.pos, enc.entity) };
+                            if let Some(enc) = tracker.encounters_mut().get_mut(idx)
+                                && add_marker
+                                && enc.entity.is_none()
+                                && (moved
+                                    || enc.blip == 0
+                                    || !unsafe { does_blip_exist(&natives, enc.blip) })
+                            {
+                                if enc.blip != 0 {
+                                    unsafe { remove_blip(&natives, enc.blip) };
+                                }
+                                enc.blip =
+                                    unsafe { self.create_marker(enc.source, enc.pos, enc.entity) };
+                            }
+                            continue;
+                        }
+
+                        match tracker.ingest(
+                            sig.source,
+                            pos,
+                            sig.entity,
+                            sig.thread_id,
+                            sig.instance_id,
+                            sig.script_hash,
+                            player_pos,
+                            cfg,
+                        ) {
+                            IngestOutcome::Added { idx, evicted_blip } => {
+                                if let Some(old_blip) = evicted_blip {
+                                    unsafe { remove_blip(&natives, old_blip) };
+                                }
+                                let blip =
+                                    unsafe { self.create_marker(sig.source, pos, sig.entity) };
+                                if let Some(enc) = tracker.encounters_mut().get_mut(idx) {
+                                    enc.blip = blip;
+                                }
+                                self.notify_spawn(sig.source, player_pos, pos);
+                                if self.auto_waypoint.load(Ordering::Acquire) {
+                                    unsafe {
+                                        let _ = set_waypoint(&natives, pos);
+                                    }
+                                }
+                                self.host.log(
+                                    LogLevel::Info,
+                                    &format!(
+                                        "encounter spawned: {:?} at ({:.1}, {:.1}, {:.1}) dist={:.0}m id={:#x} thread={} blip={}",
+                                        sig.source,
+                                        pos[0],
+                                        pos[1],
+                                        pos[2],
+                                        distance_2d(player_pos, pos),
+                                        sig.instance_id,
+                                        sig.thread_id,
+                                        blip
+                                    ),
+                                );
+                            }
+                            IngestOutcome::Pending { evicted_blip, .. } => {
+                                if let Some(old_blip) = evicted_blip {
+                                    unsafe { remove_blip(&natives, old_blip) };
+                                }
+                            }
+                            IngestOutcome::Updated { idx, moved } => {
+                                if let Some(enc) = tracker.encounters_mut().get_mut(idx)
+                                    && enc.confirmed
+                                    && add_marker
+                                {
+                                    let needs_recreate = (moved && enc.entity.is_none())
+                                        || enc.blip == 0
+                                        || !unsafe { does_blip_exist(&natives, enc.blip) };
+                                    if needs_recreate {
+                                        if enc.blip != 0 {
+                                            unsafe { remove_blip(&natives, enc.blip) };
+                                        }
+                                        enc.blip = unsafe {
+                                            self.create_marker(enc.source, enc.pos, enc.entity)
+                                        };
+                                    }
+                                }
+                            }
+                            IngestOutcome::Ignored => {}
                         }
                     }
-                    IngestOutcome::Ignored => {}
                 }
             }
         }
 
-        // 5. Handle waypoint hotkey.
+        // 4. Handle waypoint hotkey.
         if self.want_waypoint.swap(false, Ordering::AcqRel) {
             let target = self
                 .tracker
@@ -1171,14 +1255,15 @@ impl NativeMod for EncounterRadar {
             }
         }
 
-        // 6. Periodic lifecycle polling, stabilization confirmation & HUD snapshot refresh.
+        // 5. Periodic lifecycle polling, VISE style registration, stabilization & HUD refresh.
         let last = self.last_poll_frame.load(Ordering::Relaxed);
         if frame.wrapping_sub(last) >= POLL_INTERVAL_FRAMES {
             self.last_poll_frame.store(frame, Ordering::Relaxed);
-            if let Some(states) =
-                read_compass_group_states(&self.host.memory(), self.host.title_base())
-            {
-                // Observed HUD group 0x58 states in GTA VI 1.0.2.1:
+            if unsafe { self.vise_ui.poll_register(&self.host) } {
+                unsafe { self.refresh_all_markers(&natives) };
+            }
+            if let Some(states) = read_compass_group_states(&self.host) {
+                // Observed HUD group 0x58 states in title build 1.0.2.1:
                 // 4 / 1 = visible (on-foot / active), 8 = faded/transitioning, 2 = hidden (menu/off).
                 let visible = matches!(states[0], 1 | 4);
                 self.top_compass_visible.store(visible, Ordering::Release);
@@ -1193,7 +1278,11 @@ impl NativeMod for EncounterRadar {
                     );
                 }
             }
-            let step_dt = dt * f64::from(POLL_INTERVAL_FRAMES);
+            let step_dt = self
+                .poll_accum_secs
+                .lock()
+                .map(|mut acc| std::mem::replace(&mut *acc, 0.0))
+                .unwrap_or(0.0);
             if let Ok(mut tracker) = self.tracker.lock() {
                 let (stale, newly_confirmed) = tracker.advance_and_prune(
                     step_dt,
@@ -1304,134 +1393,13 @@ impl NativeMod for EncounterRadar {
     }
 
     fn shutdown(&self) {
-        if let Ok(mut sub) = self.style_event_sub.lock()
-            && let Some(handle) = sub.take()
-        {
-            let _ = self.host.events().unsubscribe(handle);
-        }
+        self.vise_ui.shutdown(&self.host);
         if let Ok(mut watches) = self.watches.lock() {
             remove_watches(self.host, &mut watches);
         }
         self.host
             .log(LogLevel::Info, "encounter-radar shutting down");
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ViseStyles {
-    white: u32,
-    red: u32,
-    label_white: u32,
-    label_red: u32,
-}
-
-/// Resolves PengVIn's `mods` directory (`$XDG_DATA_HOME/PengVIn/mods` or `$HOME/.local/share/PengVIn/mods`).
-fn pengvin_mods_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(base.join("PengVIn/mods"))
-}
-
-/// Resolves PengVIn's `vise.log` path (`$XDG_DATA_HOME` or `$HOME/.local/share`).
-fn vise_log_path() -> Option<PathBuf> {
-    Some(pengvin_mods_dir()?.join(".pengvin/logs/vise.log"))
-}
-
-/// Writes the embedded VISE companion script into `<mods>/vise/scripts/` when missing or outdated.
-fn ensure_vise_script_installed(host: &Host) {
-    let Some(mods_dir) = pengvin_mods_dir() else {
-        return;
-    };
-    let scripts_dir = mods_dir.join("vise/scripts");
-    let dest = scripts_dir.join(VISE_STYLES_FILENAME);
-    match std::fs::read_to_string(&dest) {
-        Ok(existing) if existing == VISE_STYLES_SCRIPT => return,
-        _ => {}
-    }
-    if let Err(err) = std::fs::create_dir_all(&scripts_dir) {
-        host.log(
-            LogLevel::Warn,
-            &format!("failed to create {}: {err}", scripts_dir.display()),
-        );
-        return;
-    }
-    match std::fs::write(&dest, VISE_STYLES_SCRIPT) {
-        Ok(()) => host.log(
-            LogLevel::Info,
-            &format!(
-                "installed VISE companion script to {} (restart or reload VISE if custom dot colors are not active yet)",
-                dest.display()
-            ),
-        ),
-        Err(err) => host.log(
-            LogLevel::Warn,
-            &format!("failed to write {}: {err}", dest.display()),
-        ),
-    }
-}
-
-/// Parses the latest `encounter_radar_styles: registered white=0x... red=0x... label_white=0x... label_red=0x...` line.
-fn parse_vise_log_styles(text: &str) -> ViseStyles {
-    const MARKER: &str = "encounter_radar_styles: registered ";
-    let Some(pos) = text.rfind(MARKER) else {
-        return ViseStyles::default();
-    };
-    let line = text[pos + MARKER.len()..]
-        .lines()
-        .next()
-        .unwrap_or_default();
-    fn parse_hex_field(line: &str, prefix: &str) -> u32 {
-        let Some(idx) = line.find(prefix) else {
-            return 0;
-        };
-        let hex: String = line[idx + prefix.len()..]
-            .chars()
-            .take_while(|c| c.is_ascii_hexdigit())
-            .collect();
-        u32::from_str_radix(&hex, 16).unwrap_or(0)
-    }
-    ViseStyles {
-        white: parse_hex_field(line, "white=0x"),
-        red: parse_hex_field(line, "red=0x"),
-        label_white: parse_hex_field(line, "label_white=0x"),
-        label_red: parse_hex_field(line, "label_red=0x"),
-    }
-}
-
-/// Extracts custom style & label hashes from VISE's JSON event payload.
-fn parse_vise_styles(payload: &str) -> ViseStyles {
-    fn extract_u32(s: &str, key: &str) -> u32 {
-        let pattern = format!("\"{key}\"");
-        let Some(pos) = s.find(&pattern) else {
-            return 0;
-        };
-        let rest = &s[pos + pattern.len()..];
-        let Some(colon) = rest.find(':') else {
-            return 0;
-        };
-        let digits: String = rest[colon + 1..]
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        digits.parse::<u32>().unwrap_or(0)
-    }
-    ViseStyles {
-        white: extract_u32(payload, "white"),
-        red: extract_u32(payload, "red"),
-        label_white: extract_u32(payload, "label_white"),
-        label_red: extract_u32(payload, "label_red"),
-    }
-}
-
-unsafe extern "C" fn on_vise_styles(user: usize, _name: Utf8, payload: Utf8) {
-    with_mod(user, |m| {
-        if let Some(text) = unsafe { payload.text(4096) } {
-            m.on_vise_styles_event(text);
-        }
-    });
 }
 
 unsafe extern "C" fn on_native_post(
@@ -1453,11 +1421,12 @@ unsafe extern "C" fn on_native_post(
             // SAFETY: host guarantees `argc` readable 64-bit script stack cells at `args`.
             unsafe { std::slice::from_raw_parts(args, (argc as usize).min(32)) }
         };
-        let res_slice = if results.is_null() {
+        let ret_cells = watched_native_return_cells(hash);
+        let res_slice = if results.is_null() || ret_cells == 0 {
             &[]
         } else {
-            // SAFETY: host provides a 16-cell result buffer when non-null; read first 4 cells.
-            unsafe { std::slice::from_raw_parts(results, 4) }
+            // SAFETY: host forwards the native's return buffer with at least `ret_cells` cells.
+            unsafe { std::slice::from_raw_parts(results, ret_cells) }
         };
         m.on_watched_native(hash, arg_slice, res_slice);
     }));
@@ -1543,39 +1512,3 @@ unsafe extern "C" fn on_test_action(user: usize, _: ActionId) {
 }
 
 declare_mod!(EncounterRadar);
-
-#[cfg(test)]
-mod tests {
-    use super::{ViseStyles, parse_vise_log_styles, parse_vise_styles};
-
-    #[test]
-    fn parses_vise_style_hashes_from_json_payload() {
-        let s = parse_vise_styles(
-            r#"{"label_red":67890,"label_white":12345,"red":305419896,"white":2271560481}"#,
-        );
-        assert_eq!(
-            s,
-            ViseStyles {
-                white: 2271560481,
-                red: 305419896,
-                label_white: 12345,
-                label_red: 67890,
-            }
-        );
-    }
-
-    #[test]
-    fn parses_vise_style_hashes_from_log_tail() {
-        let log = "[INFO] encounter_radar_styles: registered white=0x11111111 red=0x22222222\n\
-                   [INFO] encounter_radar_styles: registered white=0x4D53544C red=0x4D53544D label_white=0xCAFEBABE label_red=0xDEADBEEF\n";
-        assert_eq!(
-            parse_vise_log_styles(log),
-            ViseStyles {
-                white: 0x4D53_544C,
-                red: 0x4D53_544D,
-                label_white: 0xCAFE_BABE,
-                label_red: 0xDEAD_BEEF,
-            }
-        );
-    }
-}

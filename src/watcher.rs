@@ -1,4 +1,4 @@
-//! ABI v1.6 `native_watch` hooks for GTA VI random encounter / world event detection,
+//! ABI v1.6 `native_watch` hooks for random encounter / world event detection,
 //! plus defensive script-argument coordinate/entity extraction and TLS thread inspection.
 
 use pengvin_mod::Host;
@@ -11,29 +11,38 @@ use crate::natives::{
     H_GET_SCRIPT_AREA_POSITION, H_GET_TRANSFORM_POSITION_FROM_GUID,
     H_GET_WORLD_EVENTS_OF_AREA_DEFINITION, H_NOTIFY_PLAYER_OF_SCRIPT_AREA,
     H_RECORD_SCRIPT_INSTANCE_OUTCOME, H_SELECT_WORLD_EVENT_ASYNC, H_SET_INSTANCE_INITIALIZED,
-    H_SET_INSTANCE_OPTION_FLAG, H_SET_INSTANCE_STATE, H_SYNC_GET_PROPERTY_COORDS,
-    H_TRIGGER_SONAR_BLIP, H_TRIGGER_SONAR_BLIP_ON_ENTITY, H_TRY_BEGIN_SCRIPT_INSTANCE_FOR_GUID,
-    H_UPDATE_SCRIPT_INSTANCE_POSITION, does_entity_exist, get_hash_of_this_script_name,
-    get_id_of_this_thread, is_valid_entity, unpack_vec3,
+    H_SET_INSTANCE_OPTION_FLAG, H_SET_INSTANCE_STATE, H_TRIGGER_SONAR_BLIP,
+    H_TRIGGER_SONAR_BLIP_ON_ENTITY, H_TRY_BEGIN_SCRIPT_INSTANCE_FOR_GUID,
+    H_UPDATE_SCRIPT_INSTANCE_POSITION, TITLE_BUILD_IMAGE_SIZE, TITLE_BUILD_TIMESTAMP,
+    does_entity_exist, get_hash_of_this_script_name, get_id_of_this_thread, is_valid_entity,
+    unpack_vec3,
 };
 use crate::tracker::distance_2d;
 
-/// HUD controller singleton RVA (GTA VI 1.0.2.1, verified in PengVIn `phone_navigation.rs`).
+/// HUD controller singleton RVA (title build 1.0.2.1).
 const HUD_CONTROLLER_RVA: usize = 0x78A_EED0;
-/// Group index for the game's top compass / radar bar inside the HUD controller table (`+0x20`).
+/// Group index for the title's top compass / radar bar inside the HUD controller table (`+0x20`).
 const COMPASS_GROUP_ID: usize = 0x58;
 
-/// Reads the live `[u32; 3]` visibility state words of GTA VI's top compass HUD group (`0x58`).
-/// Returns `None` if the HUD controller isn't live or doesn't match the expected group ID.
-pub fn read_compass_group_states(memory: &Memory, title_base: usize) -> Option<[u32; 3]> {
+/// Reads the live `[u32; 3]` visibility state words of the title's top compass HUD group (`0x58`).
+/// Gated on build 1.0.2.1 PE timestamp and `SizeOfImage`; returns `None` on other builds or if the
+/// HUD controller isn't live.
+pub fn read_compass_group_states(host: &Host) -> Option<[u32; 3]> {
+    if host.title_timestamp() != TITLE_BUILD_TIMESTAMP
+        || host.title_image_size() != TITLE_BUILD_IMAGE_SIZE
+    {
+        return None;
+    }
+    let title_base = host.title_base();
     if title_base == 0 {
         return None;
     }
-    let hud_ptr = read_u64(memory, (title_base + HUD_CONTROLLER_RVA) as u64)? as usize;
+    let memory = host.memory();
+    let hud_ptr = read_u64(&memory, (title_base + HUD_CONTROLLER_RVA) as u64)? as usize;
     if !(0x1_0000..=0x7FFF_FFFF_FFFF).contains(&hud_ptr) {
         return None;
     }
-    let group_ptr = read_u64(memory, (hud_ptr + 0x20 + COMPASS_GROUP_ID * 8) as u64)? as usize;
+    let group_ptr = read_u64(&memory, (hud_ptr + 0x20 + COMPASS_GROUP_ID * 8) as u64)? as usize;
     if !(0x1_0000..=0x7FFF_FFFF_FFFF).contains(&group_ptr) {
         return None;
     }
@@ -48,7 +57,7 @@ pub fn read_compass_group_states(memory: &Memory, title_base: usize) -> Option<[
     (id == COMPASS_GROUP_ID as u32).then_some([s0, s1, s2])
 }
 
-/// World coordinate sanity bounds for GTA VI (meters).
+/// World coordinate sanity bounds for the title (meters).
 const MAX_WORLD_XY: f32 = 12_000.0;
 const MIN_WORLD_Z: f32 = -500.0;
 const MAX_WORLD_Z: f32 = 2_500.0;
@@ -71,6 +80,17 @@ pub unsafe fn current_caller_thread(natives: &Natives) -> CallerThread {
         thread_id,
         script_hash,
     }
+}
+
+/// Reads a single `u32` from title memory using PengVIn's fault-guarded reader.
+pub fn read_u32(memory: &Memory, addr: u64) -> Option<u32> {
+    if !(0x1_0000..=0x7FFF_FFFF_FFFF).contains(&addr) {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    memory
+        .read(addr as usize, &mut buf)
+        .then(|| u32::from_le_bytes(buf))
 }
 
 /// Reads a single `u64` from title memory using PengVIn's fault-guarded reader.
@@ -103,7 +123,7 @@ pub fn preview_struct_words(memory: &Memory, addr: u64, count: usize) -> Option<
     Some(words)
 }
 
-/// Returns true if `pos` looks like a real GTA VI world coordinate (not all-zero, not NaN/huge).
+/// Returns true if `pos` looks like a real world coordinate in the title (not all-zero, not NaN/huge).
 pub fn is_plausible_world_pos(pos: [f32; 3]) -> bool {
     let [x, y, z] = pos;
     if !(x.is_finite() && y.is_finite() && z.is_finite()) {
@@ -121,7 +141,7 @@ pub fn is_plausible_world_pos(pos: [f32; 3]) -> bool {
 
 /// Extracts world coordinates from a watched native's script stack cells.
 ///
-/// Supports both GTA VI's packed 16-byte Vec3 convention (`[x|y, z]`) and unpacked 3-cell floats
+/// Supports both the title's packed 16-byte Vec3 convention (`[x|y, z]`) and unpacked 3-cell floats
 /// (`[x, y, z]`), starting at any cell offset (e.g. after a leading hash argument).
 pub fn extract_coords_from_args(args: &[u64]) -> Option<[f32; 3]> {
     // 1. Prefer packed 16-byte Vec3 pairs where `args[i]` actually has a non-zero upper 32-bit
@@ -237,6 +257,33 @@ pub fn find_vec3_near(buf: &[u8], player: [f32; 3], max_dist: f32) -> Option<[f3
     None
 }
 
+/// Extracts a packed `Vec3` at a specific cell offset if plausible.
+pub fn extract_packed_vec3_at(args: &[u64], offset: usize) -> Option<[f32; 3]> {
+    if offset + 2 > args.len() {
+        return None;
+    }
+    let pos = unpack_vec3([args[offset], args[offset + 1]]);
+    is_plausible_world_pos(pos).then_some(pos)
+}
+
+/// Extracts world coordinates for `MISC::_ADD_FORCED_EVENT_AT_COORDS` or `HUD::TRIGGER_SONAR_BLIP`,
+/// preferring the verified packed `Vec3` argument slots before falling back to generic scanning.
+pub fn extract_coord_native_pos(args: &[u64]) -> Option<[f32; 3]> {
+    extract_packed_vec3_at(args, 1)
+        .or_else(|| extract_packed_vec3_at(args, 0))
+        .or_else(|| extract_coords_from_args(args))
+}
+
+/// Verified return-value cell count for each watched native in title build 1.0.2.1.
+/// Prevents reading past the script interpreter's native return slot in `on_native_post`.
+pub const fn watched_native_return_cells(hash: u64) -> usize {
+    match hash {
+        H_BLIP_ADD_FOR_COORDS | H_BLIP_ADD_FOR_ENTITY | H_TRY_BEGIN_SCRIPT_INSTANCE_FOR_GUID => 1,
+        H_GET_TRANSFORM_POSITION_FROM_GUID | H_GET_SCRIPT_AREA_POSITION => 2,
+        _ => 0,
+    }
+}
+
 /// All native watches installed by Encounter Radar.
 pub const WATCHED_NATIVES: &[(&str, u64)] = &[
     ("HUD::TRIGGER_SONAR_BLIP", H_TRIGGER_SONAR_BLIP),
@@ -297,10 +344,6 @@ pub const WATCHED_NATIVES: &[(&str, u64)] = &[
     (
         "MISC::_GET_SCRIPT_AREA_POSITION",
         H_GET_SCRIPT_AREA_POSITION,
-    ),
-    (
-        "SCRIPT::_SYNC_GET_PROPERTY_COORDS",
-        H_SYNC_GET_PROPERTY_COORDS,
     ),
     ("MAP::BLIP_ADD_FOR_COORDS", H_BLIP_ADD_FOR_COORDS),
     ("MAP::BLIP_ADD_FOR_ENTITY", H_BLIP_ADD_FOR_ENTITY),

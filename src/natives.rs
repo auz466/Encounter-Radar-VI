@@ -1,14 +1,18 @@
-//! Binary-verified GTA VI 1.0.2.1 native hashes (from VISE SDK) and typed cell-layout wrappers
+//! Binary-verified title build 1.0.2.1 native hashes and typed cell-layout wrappers
 //! over `pengvin_mod::hooks::Natives`.
 
 use std::sync::OnceLock;
 
 use pengvin_mod::hooks::Natives;
 
-/// 16-byte GTA VI 1.0.2.1 entity/ped handle (`lo | hi == 0` is invalid).
+/// Verified PE timestamp and `SizeOfImage` for title build `1.0.2.1`.
+pub const TITLE_BUILD_TIMESTAMP: u32 = 0x6AF7_83D4;
+pub const TITLE_BUILD_IMAGE_SIZE: u32 = 0x0B06_D000;
+
+/// 16-byte title entity/ped handle (`lo | hi == 0` is invalid).
 pub type EntityHandle = [u64; 2];
 
-/// 4-byte GTA VI 1.0.2.1 blip handle (`0` is invalid).
+/// 4-byte title blip handle (`0` is invalid).
 pub type BlipHandle = i32;
 
 // --- Watched encounter / world-event natives ---
@@ -46,8 +50,6 @@ pub const H_NOTIFY_PLAYER_OF_SCRIPT_AREA: u64 = 0xEE60_0F22_A065_7B1F;
 pub const H_GET_TRANSFORM_POSITION_FROM_GUID: u64 = 0x80FE_FC77_1728_5E68;
 /// `MISC::_GET_SCRIPT_AREA_POSITION` — resolves a script area handle to a world `Vec3`.
 pub const H_GET_SCRIPT_AREA_POSITION: u64 = 0xF77F_6F37_AB9B_41BA;
-/// `SCRIPT::_SYNC_GET_PROPERTY_COORDS` — resolves a synced script property to a world `Vec3`.
-pub const H_SYNC_GET_PROPERTY_COORDS: u64 = 0x0BBF_CA70_F8D3_03A0;
 
 // --- Player & Entity natives ---
 /// `PLAYER::PLAYER_PED_ID` (`() -> Entity`).
@@ -81,11 +83,11 @@ pub const H_GET_HASH_OF_THIS_SCRIPT_NAME: u64 = 0xA3D9_B69F_43D3_6D80;
 /// `SCRIPT::IS_THREAD_ACTIVE` (`(i32 thread_id, BOOL include_exiting_or_paused) -> BOOL`, 2 cells).
 pub const H_IS_THREAD_ACTIVE: u64 = 0x2705_9BE8_B916_51C9;
 
-/// Binary-verified GTA VI 1.0.2.1 fallback blip styles (used if the VISE companion script is absent).
+/// Binary-verified title 1.0.2.1 fallback blip styles (used if VISE GameUI styles are unavailable).
 pub const BLIP_STYLE_WAYPOINT: u32 = 0x85C4_987B;
 pub const BLIP_STYLE_OBJECTIVE: u32 = 0x1857_A152;
 
-/// Case-insensitive 32-bit Jenkins One-At-A-Time hash (matches GTA VI script & blip hashes).
+/// Case-insensitive 32-bit Jenkins One-At-A-Time hash (matches title script & blip hashes).
 pub const fn joaat32(bytes: &[u8]) -> u32 {
     let mut h = 0u32;
     let mut i = 0;
@@ -100,7 +102,7 @@ pub const fn joaat32(bytes: &[u8]) -> u32 {
     h.wrapping_add(h << 15)
 }
 
-/// Packs a 3D world position into GTA VI's 16-byte Vec3 representation (2 script stack cells).
+/// Packs a 3D world position into the title's 16-byte Vec3 representation (2 script stack cells).
 #[inline]
 pub fn pack_vec3(pos: [f32; 3]) -> [u64; 2] {
     [
@@ -333,7 +335,7 @@ pub unsafe fn is_thread_active(natives: &Natives, thread_id: u32) -> bool {
         .is_some_and(|[r]| (r as u32) != 0)
 }
 
-/// Returns true if `script_hash` matches a known GTA VI story mission script.
+/// Returns true if `script_hash` matches a known story mission script in the title.
 pub fn is_story_mission_script(script_hash: u32) -> bool {
     if script_hash == 0 {
         return false;
