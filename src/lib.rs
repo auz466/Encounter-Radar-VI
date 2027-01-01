@@ -198,16 +198,40 @@ impl EventQueue {
     }
 }
 
+/// Per-event-type notification toggles (toast, HUD radar pill, audio chime, map marker).
+struct EventNotifySettings {
+    toast: AtomicBool,
+    hud: AtomicBool,
+    chime: AtomicBool,
+    map_marker: AtomicBool,
+}
+
+impl EventNotifySettings {
+    fn new_all_enabled() -> Self {
+        Self {
+            toast: AtomicBool::new(true),
+            hud: AtomicBool::new(true),
+            chime: AtomicBool::new(true),
+            map_marker: AtomicBool::new(true),
+        }
+    }
+
+    fn any_enabled(&self) -> bool {
+        self.toast.load(Ordering::Acquire)
+            || self.hud.load(Ordering::Acquire)
+            || self.chime.load(Ordering::Acquire)
+            || self.map_marker.load(Ordering::Acquire)
+    }
+}
+
 struct EncounterRadar {
     host: Host,
 
     // Live settings (editable in Pause -> Settings -> PengVIn -> Mods).
     enabled: AtomicBool,
     max_range_bits: AtomicU64,
-    show_toast: AtomicBool,
-    show_hud: AtomicBool,
-    play_chime: AtomicBool,
-    add_map_marker: AtomicBool,
+    interactive_notify: EventNotifySettings,
+    ambient_notify: EventNotifySettings,
     blip_scale_bits: AtomicU64,
     auto_waypoint: AtomicBool,
     marker_timeout_enabled: AtomicBool,
@@ -217,7 +241,10 @@ struct EncounterRadar {
 
     // Last reconciled setting values on the script thread (for live transition handling).
     last_enabled: AtomicBool,
-    last_add_map_marker: AtomicBool,
+    last_interactive_map_marker: AtomicBool,
+    last_ambient_map_marker: AtomicBool,
+    last_interactive_hud: AtomicBool,
+    last_ambient_hud: AtomicBool,
     last_blip_scale_bits: AtomicU64,
 
     // Pending actions requested from hotkeys / config buttons (executed on script tick).
@@ -262,6 +289,14 @@ impl EncounterRadar {
                 0.0
             },
             ignore_missions: self.ignore_missions.load(Ordering::Acquire),
+        }
+    }
+
+    fn notify_settings(&self, source: SignalSource) -> &EventNotifySettings {
+        if source.is_major_event() {
+            &self.interactive_notify
+        } else {
+            &self.ambient_notify
         }
     }
 
@@ -350,7 +385,11 @@ impl EncounterRadar {
         pos: [f32; 3],
         entity: Option<[u64; 2]>,
     ) -> i32 {
-        if !self.add_map_marker.load(Ordering::Acquire) {
+        if !self
+            .notify_settings(source)
+            .map_marker
+            .load(Ordering::Acquire)
+        {
             return 0;
         }
         let natives = self.host.natives();
@@ -383,13 +422,14 @@ impl EncounterRadar {
     }
 
     fn notify_spawn(&self, source: SignalSource, player_pos: [f32; 3], target_pos: [f32; 3]) {
+        let settings = self.notify_settings(source);
         let dist = distance_2d(player_pos, target_pos).round() as i32;
         let dir = cardinal_direction(player_pos, target_pos);
-        if self.show_toast.load(Ordering::Acquire) {
+        if settings.toast.load(Ordering::Acquire) {
             let msg = format!("{} nearby — {}m {}", source.label(), dist, dir);
             self.host.toast(&msg, 5_000);
         }
-        if self.play_chime.load(Ordering::Acquire) {
+        if settings.chime.load(Ordering::Acquire) {
             audio::play_ping(&self.host.audio());
         }
     }
@@ -873,10 +913,8 @@ impl NativeMod for EncounterRadar {
             host,
             enabled: AtomicBool::new(true),
             max_range_bits: AtomicU64::new(450.0_f64.to_bits()),
-            show_toast: AtomicBool::new(true),
-            show_hud: AtomicBool::new(true),
-            play_chime: AtomicBool::new(true),
-            add_map_marker: AtomicBool::new(true),
+            interactive_notify: EventNotifySettings::new_all_enabled(),
+            ambient_notify: EventNotifySettings::new_all_enabled(),
             blip_scale_bits: AtomicU64::new(1.15_f64.to_bits()),
             auto_waypoint: AtomicBool::new(false),
             marker_timeout_enabled: AtomicBool::new(true),
@@ -884,7 +922,10 @@ impl NativeMod for EncounterRadar {
             ignore_missions: AtomicBool::new(true),
             debug_log: AtomicBool::new(false),
             last_enabled: AtomicBool::new(true),
-            last_add_map_marker: AtomicBool::new(true),
+            last_interactive_map_marker: AtomicBool::new(true),
+            last_ambient_map_marker: AtomicBool::new(true),
+            last_interactive_hud: AtomicBool::new(true),
+            last_ambient_hud: AtomicBool::new(true),
             last_blip_scale_bits: AtomicU64::new(1.15_f64.to_bits()),
             want_waypoint: AtomicBool::new(false),
             want_clear: AtomicBool::new(false),
@@ -940,49 +981,109 @@ impl NativeMod for EncounterRadar {
         }
 
         if let Some(id) = cfg.register_bool(
-            "show_toast",
-            "Show Toast Notification",
-            "Displays a corner toast with distance and direction when an encounter spawns.",
+            "interactive_toast",
+            "Interactive: Toast Notification",
+            "Displays a corner toast with distance and direction when an Interactive Encounter spawns.",
             true,
-            Some(on_show_toast_change),
+            Some(on_interactive_toast_change),
             user,
         ) {
-            self.show_toast.store(cfg.get_bool(id), Ordering::Release);
+            self.interactive_notify
+                .toast
+                .store(cfg.get_bool(id), Ordering::Release);
         }
 
         if let Some(id) = cfg.register_bool(
-            "show_hud",
-            "Show HUD Radar Pill",
-            "Draws a live distance and compass indicator while an encounter is active nearby.",
+            "interactive_hud",
+            "Interactive: HUD Radar Pill",
+            "Shows Interactive Encounters in the live top-center HUD radar pill.",
             true,
-            Some(on_show_hud_change),
-            user,
-        ) {
-            self.show_hud.store(cfg.get_bool(id), Ordering::Release);
-        }
-
-        if let Some(id) = cfg.register_bool(
-            "play_chime",
-            "Play Radar Chime",
-            "Plays a soft two-tone audio ping when a new encounter spawns nearby.",
-            true,
-            Some(on_play_chime_change),
-            user,
-        ) {
-            self.play_chime.store(cfg.get_bool(id), Ordering::Release);
-        }
-
-        if let Some(id) = cfg.register_bool(
-            "add_map_marker",
-            "Add Map Marker",
-            "Places a persistent blip on the minimap and pause map for each active encounter.",
-            true,
-            Some(on_add_map_marker_change),
+            Some(on_interactive_hud_change),
             user,
         ) {
             let v = cfg.get_bool(id);
-            self.add_map_marker.store(v, Ordering::Release);
-            self.last_add_map_marker.store(v, Ordering::Release);
+            self.interactive_notify.hud.store(v, Ordering::Release);
+            self.last_interactive_hud.store(v, Ordering::Release);
+        }
+
+        if let Some(id) = cfg.register_bool(
+            "interactive_chime",
+            "Interactive: Radar Chime",
+            "Plays a soft two-tone audio ping when an Interactive Encounter spawns nearby.",
+            true,
+            Some(on_interactive_chime_change),
+            user,
+        ) {
+            self.interactive_notify
+                .chime
+                .store(cfg.get_bool(id), Ordering::Release);
+        }
+
+        if let Some(id) = cfg.register_bool(
+            "interactive_map_marker",
+            "Interactive: Map Marker",
+            "Places a persistent red blip on the minimap and pause map for active Interactive Encounters.",
+            true,
+            Some(on_interactive_map_marker_change),
+            user,
+        ) {
+            let v = cfg.get_bool(id);
+            self.interactive_notify
+                .map_marker
+                .store(v, Ordering::Release);
+            self.last_interactive_map_marker.store(v, Ordering::Release);
+        }
+
+        if let Some(id) = cfg.register_bool(
+            "ambient_toast",
+            "Ambient: Toast Notification",
+            "Displays a corner toast with distance and direction when an Ambient Event spawns.",
+            true,
+            Some(on_ambient_toast_change),
+            user,
+        ) {
+            self.ambient_notify
+                .toast
+                .store(cfg.get_bool(id), Ordering::Release);
+        }
+
+        if let Some(id) = cfg.register_bool(
+            "ambient_hud",
+            "Ambient: HUD Radar Pill",
+            "Shows Ambient Events in the live top-center HUD radar pill.",
+            true,
+            Some(on_ambient_hud_change),
+            user,
+        ) {
+            let v = cfg.get_bool(id);
+            self.ambient_notify.hud.store(v, Ordering::Release);
+            self.last_ambient_hud.store(v, Ordering::Release);
+        }
+
+        if let Some(id) = cfg.register_bool(
+            "ambient_chime",
+            "Ambient: Radar Chime",
+            "Plays a soft two-tone audio ping when an Ambient Event spawns nearby.",
+            true,
+            Some(on_ambient_chime_change),
+            user,
+        ) {
+            self.ambient_notify
+                .chime
+                .store(cfg.get_bool(id), Ordering::Release);
+        }
+
+        if let Some(id) = cfg.register_bool(
+            "ambient_map_marker",
+            "Ambient: Map Marker",
+            "Places a persistent white blip on the minimap and pause map for active Ambient Events.",
+            true,
+            Some(on_ambient_map_marker_change),
+            user,
+        ) {
+            let v = cfg.get_bool(id);
+            self.ambient_notify.map_marker.store(v, Ordering::Release);
+            self.last_ambient_map_marker.store(v, Ordering::Release);
         }
 
         if let Some(id) = cfg.register_float(
@@ -1212,32 +1313,51 @@ impl NativeMod for EncounterRadar {
             *acc += dt.max(0.0);
         }
 
-        // Reconcile `add_map_marker` and `blip_scale` live transitions on existing blips.
-        let add_marker = self.add_map_marker.load(Ordering::Acquire);
-        let prev_add_marker = self.last_add_map_marker.swap(add_marker, Ordering::AcqRel);
-        if prev_add_marker != add_marker
+        // Reconcile per-event map marker, HUD pill, and `blip_scale` live transitions.
+        let interactive_marker = self.interactive_notify.map_marker.load(Ordering::Acquire);
+        let ambient_marker = self.ambient_notify.map_marker.load(Ordering::Acquire);
+        let prev_interactive_marker = self
+            .last_interactive_map_marker
+            .swap(interactive_marker, Ordering::AcqRel);
+        let prev_ambient_marker = self
+            .last_ambient_map_marker
+            .swap(ambient_marker, Ordering::AcqRel);
+        if (prev_interactive_marker != interactive_marker || prev_ambient_marker != ambient_marker)
             && let Ok(mut tracker) = self.tracker.lock()
         {
-            if !add_marker {
-                for enc in tracker.encounters_mut() {
-                    if enc.blip != 0 {
-                        unsafe { remove_blip(&natives, enc.blip) };
-                        enc.blip = 0;
-                    }
+            for enc in tracker.encounters_mut() {
+                let want = self
+                    .notify_settings(enc.source)
+                    .map_marker
+                    .load(Ordering::Acquire);
+                if !want && enc.blip != 0 {
+                    unsafe { remove_blip(&natives, enc.blip) };
+                    enc.blip = 0;
+                } else if want && enc.confirmed && enc.blip == 0 {
+                    enc.blip = unsafe { self.create_marker(enc.source, enc.pos, enc.entity) };
                 }
-            } else {
-                for enc in tracker.encounters_mut() {
-                    if enc.confirmed && enc.blip == 0 {
-                        enc.blip = unsafe { self.create_marker(enc.source, enc.pos, enc.entity) };
-                    }
-                }
+            }
+        }
+
+        let interactive_hud = self.interactive_notify.hud.load(Ordering::Acquire);
+        let ambient_hud = self.ambient_notify.hud.load(Ordering::Acquire);
+        let prev_interactive_hud = self
+            .last_interactive_hud
+            .swap(interactive_hud, Ordering::AcqRel);
+        let prev_ambient_hud = self.last_ambient_hud.swap(ambient_hud, Ordering::AcqRel);
+        if (prev_interactive_hud != interactive_hud || prev_ambient_hud != ambient_hud)
+            && let Ok(tracker) = self.tracker.lock()
+        {
+            let snap = tracker.hud_snapshot(player_pos, ambient_hud, interactive_hud);
+            if let Ok(mut hud) = self.hud.lock() {
+                *hud = snap;
             }
         }
 
         let scale_bits = self.blip_scale_bits.load(Ordering::Acquire);
         let prev_scale_bits = self.last_blip_scale_bits.swap(scale_bits, Ordering::AcqRel);
         if scale_bits != prev_scale_bits
-            && add_marker
+            && (interactive_marker || ambient_marker)
             && let Ok(mut tracker) = self.tracker.lock()
         {
             let scale = self.blip_scale();
@@ -1338,7 +1458,10 @@ impl NativeMod for EncounterRadar {
                                 tracker.rebind_confirmed_near(sig.instance_id, pos)
                         {
                             if let Some(enc) = tracker.encounters_mut().get_mut(idx)
-                                && add_marker
+                                && self
+                                    .notify_settings(enc.source)
+                                    .map_marker
+                                    .load(Ordering::Acquire)
                                 && enc.entity.is_none()
                                 && (moved
                                     || enc.blip == 0
@@ -1375,7 +1498,9 @@ impl NativeMod for EncounterRadar {
                                     enc.blip = blip;
                                 }
                                 self.notify_spawn(sig.source, player_pos, pos);
-                                if self.auto_waypoint.load(Ordering::Acquire) {
+                                if self.auto_waypoint.load(Ordering::Acquire)
+                                    && self.notify_settings(sig.source).any_enabled()
+                                {
                                     unsafe {
                                         let _ = set_waypoint(&natives, pos);
                                     }
@@ -1403,7 +1528,10 @@ impl NativeMod for EncounterRadar {
                             IngestOutcome::Updated { idx, moved } => {
                                 if let Some(enc) = tracker.encounters_mut().get_mut(idx)
                                     && enc.confirmed
-                                    && add_marker
+                                    && self
+                                        .notify_settings(enc.source)
+                                        .map_marker
+                                        .load(Ordering::Acquire)
                                 {
                                     let needs_recreate = (moved && enc.entity.is_none())
                                         || enc.blip == 0
@@ -1427,11 +1555,10 @@ impl NativeMod for EncounterRadar {
 
         // 4. Handle waypoint hotkey.
         if self.want_waypoint.swap(false, Ordering::AcqRel) {
-            let target = self
-                .tracker
-                .lock()
-                .ok()
-                .and_then(|t| t.nearest(player_pos).map(|(e, d)| (e.source, e.pos, d)));
+            let target = self.tracker.lock().ok().and_then(|t| {
+                t.nearest_matching(player_pos, |e| self.notify_settings(e.source).any_enabled())
+                    .map(|(e, d)| (e.source, e.pos, d))
+            });
             if let Some((source, pos, dist)) = target {
                 unsafe {
                     let _ = set_waypoint(&natives, pos);
@@ -1495,7 +1622,9 @@ impl NativeMod for EncounterRadar {
                         enc.blip = blip;
                     }
                     self.notify_spawn(source, player_pos, pos);
-                    if self.auto_waypoint.load(Ordering::Acquire) {
+                    if self.auto_waypoint.load(Ordering::Acquire)
+                        && self.notify_settings(source).any_enabled()
+                    {
                         unsafe {
                             let _ = set_waypoint(&natives, pos);
                         }
@@ -1515,7 +1644,7 @@ impl NativeMod for EncounterRadar {
                         ),
                     );
                 }
-                let snap = tracker.hud_snapshot(player_pos);
+                let snap = tracker.hud_snapshot(player_pos, ambient_hud, interactive_hud);
                 if let Ok(mut hud) = self.hud.lock() {
                     *hud = snap;
                 }
@@ -1524,7 +1653,10 @@ impl NativeMod for EncounterRadar {
     }
 
     fn overlay(&self, surface: &Overlay) {
-        if !self.enabled.load(Ordering::Acquire) || !self.show_hud.load(Ordering::Acquire) {
+        if !self.enabled.load(Ordering::Acquire)
+            || (!self.interactive_notify.hud.load(Ordering::Acquire)
+                && !self.ambient_notify.hud.load(Ordering::Acquire))
+        {
             return;
         }
         let snap = match self.hud.lock() {
@@ -1639,20 +1771,46 @@ unsafe extern "C" fn on_max_range_change(user: usize, _: ConfigId, v: f64) {
     });
 }
 
-unsafe extern "C" fn on_show_toast_change(user: usize, _: ConfigId, v: bool) {
-    with_mod(user, |m| m.show_toast.store(v, Ordering::Release));
+unsafe extern "C" fn on_interactive_toast_change(user: usize, _: ConfigId, v: bool) {
+    with_mod(user, |m| {
+        m.interactive_notify.toast.store(v, Ordering::Release)
+    });
 }
 
-unsafe extern "C" fn on_show_hud_change(user: usize, _: ConfigId, v: bool) {
-    with_mod(user, |m| m.show_hud.store(v, Ordering::Release));
+unsafe extern "C" fn on_interactive_hud_change(user: usize, _: ConfigId, v: bool) {
+    with_mod(user, |m| {
+        m.interactive_notify.hud.store(v, Ordering::Release)
+    });
 }
 
-unsafe extern "C" fn on_play_chime_change(user: usize, _: ConfigId, v: bool) {
-    with_mod(user, |m| m.play_chime.store(v, Ordering::Release));
+unsafe extern "C" fn on_interactive_chime_change(user: usize, _: ConfigId, v: bool) {
+    with_mod(user, |m| {
+        m.interactive_notify.chime.store(v, Ordering::Release)
+    });
 }
 
-unsafe extern "C" fn on_add_map_marker_change(user: usize, _: ConfigId, v: bool) {
-    with_mod(user, |m| m.add_map_marker.store(v, Ordering::Release));
+unsafe extern "C" fn on_interactive_map_marker_change(user: usize, _: ConfigId, v: bool) {
+    with_mod(user, |m| {
+        m.interactive_notify.map_marker.store(v, Ordering::Release)
+    });
+}
+
+unsafe extern "C" fn on_ambient_toast_change(user: usize, _: ConfigId, v: bool) {
+    with_mod(user, |m| m.ambient_notify.toast.store(v, Ordering::Release));
+}
+
+unsafe extern "C" fn on_ambient_hud_change(user: usize, _: ConfigId, v: bool) {
+    with_mod(user, |m| m.ambient_notify.hud.store(v, Ordering::Release));
+}
+
+unsafe extern "C" fn on_ambient_chime_change(user: usize, _: ConfigId, v: bool) {
+    with_mod(user, |m| m.ambient_notify.chime.store(v, Ordering::Release));
+}
+
+unsafe extern "C" fn on_ambient_map_marker_change(user: usize, _: ConfigId, v: bool) {
+    with_mod(user, |m| {
+        m.ambient_notify.map_marker.store(v, Ordering::Release)
+    });
 }
 
 unsafe extern "C" fn on_blip_scale_change(user: usize, _: ConfigId, v: f64) {

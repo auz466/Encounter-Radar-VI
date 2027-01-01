@@ -25,7 +25,7 @@ A native Linux mod for PengVIn (ABI v1.6) that watches the title's world-event, 
 
 All settings are live-editable under **Pause → Settings → PengVIn → Mods → Encounter Radar**:
 
-- Enable/disable Encounter Radar, detection range (`50–1500m`), map marker toggle & scale, HUD pill, corner toast, audio chime, auto-GPS waypoint, fallback marker timeout toggle & duration (`30–900s`, out-of-range despawn still applies when disabled), story mission filtering, and debug logging.
+- Enable/disable Encounter Radar, detection range (`50–1500m`), independent **Interactive Encounter** and **Ambient Event** toggles for corner toast, HUD radar pill, audio chime, and map marker, map marker scale, auto-GPS waypoint, fallback marker timeout toggle & duration (`30–900s`, out-of-range despawn still applies when disabled), story mission filtering, and debug logging.
 - **Shift+F8**: Set GPS waypoint to the nearest active encounter.
 - **Shift+F9**: Clear all active encounter markers.
 - **Shift+F10**: Spawn test Ambient Event (40m N) and Interactive Encounter (90m N) markers.

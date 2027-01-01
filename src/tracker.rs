@@ -604,19 +604,46 @@ impl EncounterTracker {
         blips
     }
 
-    /// Returns the nearest confirmed active encounter to `player_pos`.
-    pub fn nearest(&self, player_pos: [f32; 3]) -> Option<(&ActiveEncounter, f32)> {
+    /// Returns the nearest confirmed active encounter to `player_pos` matching `include`.
+    pub fn nearest_matching(
+        &self,
+        player_pos: [f32; 3],
+        include: impl Fn(&ActiveEncounter) -> bool,
+    ) -> Option<(&ActiveEncounter, f32)> {
         self.encounters
             .iter()
-            .filter(|e| e.confirmed)
+            .filter(|e| e.confirmed && include(e))
             .map(|e| (e, distance_2d(player_pos, e.pos)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// Builds a HUD snapshot relative to `player_pos` (confirmed encounters only).
-    pub fn hud_snapshot(&self, player_pos: [f32; 3]) -> HudSnapshot {
-        let active_count = self.encounters.iter().filter(|e| e.confirmed).count();
-        let Some((nearest, dist)) = self.nearest(player_pos) else {
+    /// Returns the nearest confirmed active encounter to `player_pos`.
+    #[cfg(test)]
+    pub fn nearest(&self, player_pos: [f32; 3]) -> Option<(&ActiveEncounter, f32)> {
+        self.nearest_matching(player_pos, |_| true)
+    }
+
+    /// Builds a HUD snapshot relative to `player_pos` (confirmed encounters matching the enabled
+    /// event-type HUD toggles only).
+    pub fn hud_snapshot(
+        &self,
+        player_pos: [f32; 3],
+        show_ambient: bool,
+        show_interactive: bool,
+    ) -> HudSnapshot {
+        let include = |e: &ActiveEncounter| {
+            if e.source.is_major_event() {
+                show_interactive
+            } else {
+                show_ambient
+            }
+        };
+        let active_count = self
+            .encounters
+            .iter()
+            .filter(|e| e.confirmed && include(e))
+            .count();
+        let Some((nearest, dist)) = self.nearest_matching(player_pos, include) else {
             return HudSnapshot::default();
         };
         HudSnapshot {
@@ -1660,5 +1687,81 @@ mod tests {
         let (stale2, _) = tracker.advance_and_prune(200.0, player, cfg, |_| true, |_| None);
         assert_eq!(stale2, vec![9201]);
         assert!(tracker.encounters().is_empty());
+    }
+
+    #[test]
+    fn hud_snapshot_and_nearest_respect_event_type_filters() {
+        let mut tracker = EncounterTracker::new();
+        let player = [0.0, 0.0, 10.0];
+        let cfg = default_cfg();
+
+        // Closer Ambient Event (40m N) and farther Interactive Encounter (90m E).
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::Test,
+                [0.0, 40.0, 10.0],
+                None,
+                0,
+                0,
+                0,
+                0,
+                0,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::TestRed,
+                [90.0, 0.0, 10.0],
+                None,
+                0,
+                0,
+                0,
+                0,
+                0,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added {
+                idx: 1,
+                evicted_blip: None,
+            }
+        );
+
+        // Both enabled -> nearest is Ambient (40m N), total count 2.
+        let both = tracker.hud_snapshot(player, true, true);
+        assert_eq!(both.active_count, 2);
+        assert_eq!(both.nearest_label, "Ambient Event");
+        assert_eq!(both.nearest_dir, "N");
+        assert!((both.nearest_distance_m - 40.0).abs() < 0.1);
+
+        // Interactive only -> ignores closer Ambient Event, shows Interactive (90m E), count 1.
+        let interactive_only = tracker.hud_snapshot(player, false, true);
+        assert_eq!(interactive_only.active_count, 1);
+        assert_eq!(interactive_only.nearest_label, "Interactive Encounter");
+        assert_eq!(interactive_only.nearest_dir, "E");
+        assert!((interactive_only.nearest_distance_m - 90.0).abs() < 0.1);
+
+        // Ambient only -> ignores Interactive Encounter, shows Ambient (40m N), count 1.
+        let ambient_only = tracker.hud_snapshot(player, true, false);
+        assert_eq!(ambient_only.active_count, 1);
+        assert_eq!(ambient_only.nearest_label, "Ambient Event");
+        assert_eq!(ambient_only.nearest_dir, "N");
+
+        // Neither enabled -> empty snapshot.
+        let none = tracker.hud_snapshot(player, false, false);
+        assert_eq!(none.active_count, 0);
+
+        // nearest_matching filters by predicate as expected.
+        let (maj, maj_dist) = tracker
+            .nearest_matching(player, |e| e.source.is_major_event())
+            .expect("interactive encounter should match");
+        assert_eq!(maj.source, SignalSource::TestRed);
+        assert!((maj_dist - 90.0).abs() < 0.1);
     }
 }
