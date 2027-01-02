@@ -564,7 +564,7 @@ impl EncounterRadar {
                 let state = args.get(1).copied().unwrap_or(0) as u32;
                 if instance_id != 0 && instance_id != u32::MAX && state != 0 {
                     // Script instances that transition to state!=0 before init (when paired with
-                    // `from_guid_pos`) indicate mini-mission encounters; transitions to state>=2
+                    // `from_guid_pos`) indicate mini-mission encounters; transitions to state==2
                     // after init indicate the encounter has become active.
                     let in_pending = if let Ok(mut pending) = self.pending_instances.lock()
                         && let Some(cand) = pending.get_mut(&instance_id)
@@ -574,7 +574,7 @@ impl EncounterRadar {
                     } else {
                         false
                     };
-                    if !in_pending && state >= 2 {
+                    if !in_pending && state == 2 {
                         self.push_event(QueuedEvent::InstanceActivated(instance_id));
                     }
                 }
@@ -1533,13 +1533,13 @@ impl NativeMod for EncounterRadar {
             self.host.toast("Encounter markers cleared", 2_000);
         }
 
-        // 2. Handle test button / hotkey: spawn gold Active (20m N), white Ambient (40m N),
-        //    and red Interactive (90m N) test markers.
+        // 2. Handle test button / hotkey: spawn gold Active (20m N), white Ambient (60m N),
+        //    and red Interactive (100m N) test markers (spaced > DEDUP_RADIUS_M apart).
         if self.want_test.swap(false, Ordering::AcqRel) {
             let tests = [
                 (SignalSource::TestActive, 20.0),
-                (SignalSource::Test, 40.0),
-                (SignalSource::TestRed, 90.0),
+                (SignalSource::Test, 60.0),
+                (SignalSource::TestRed, 100.0),
             ];
             for (source, dy) in tests {
                 self.push_event(QueuedEvent::Signal(PendingSignal {
@@ -1616,7 +1616,7 @@ impl NativeMod for EncounterRadar {
                         if !blocked_mission
                             && sig.source.is_script_instance()
                             && let Some((idx, moved)) =
-                                tracker.rebind_confirmed_near(sig.instance_id, pos)
+                                tracker.rebind_confirmed_near(sig.source, sig.instance_id, pos)
                         {
                             if let Some(enc) = tracker.encounters_mut().get_mut(idx)
                                 && enc.alerted

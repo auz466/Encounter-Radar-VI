@@ -29,7 +29,7 @@ All settings are live-editable under **Pause → Settings → PengVIn → Mods �
 - Enable/disable Encounter Radar, detection range (`50–1500m`), independent **Interactive Encounter**, **Ambient Event**, and **Active Encounter** toggles for corner toast, HUD radar pill, audio chime, and map marker, map marker scale, auto-GPS waypoint, fallback marker timeout toggle & duration (`30–900s`, out-of-range despawn still applies when disabled), story mission filtering, and debug logging.
 - **Shift+F8**: Set GPS waypoint to the nearest active encounter.
 - **Shift+F9**: Clear all active encounter markers.
-- **Shift+F10**: Spawn test Active Encounter (20m N), Ambient Event (40m N), and Interactive Encounter (90m N) markers.
+- **Shift+F10**: Spawn test Active Encounter (20m N), Ambient Event (60m N), and Interactive Encounter (100m N) markers.
 - *Note on default hotkeys:* `Shift+F8`, `Shift+F9`, and `Shift+F10` overlap with **VIUI** (and `Shift+F8` also overlaps with **ViceDrive** and **Uno com Escada**). All three bindings are live-rebindable in **Pause → Settings → PengVIn → Mods**.
 
 ## Requirements

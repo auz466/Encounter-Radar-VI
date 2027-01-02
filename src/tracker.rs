@@ -269,6 +269,7 @@ impl EncounterTracker {
         // Deduplicate by script instance_id, area_id, forced_event_key, non-manager thread_id,
         // then spatial proximity.
         if let Some(idx) = self.find_matching(
+            source,
             script_instance_id,
             script_area_id,
             forced_key,
@@ -399,6 +400,7 @@ impl EncounterTracker {
 
     fn find_matching(
         &self,
+        source: SignalSource,
         instance_id: u32,
         area_id: u32,
         forced_event_key: u32,
@@ -437,9 +439,10 @@ impl EncounterTracker {
         {
             return Some(idx);
         }
-        self.encounters
-            .iter()
-            .position(|e| distance_2d(e.pos, pos) <= DEDUP_RADIUS_M)
+        self.encounters.iter().position(|e| {
+            !(source.is_test() && e.source.is_test() && e.source != source)
+                && distance_2d(e.pos, pos) <= DEDUP_RADIUS_M
+        })
     }
 
     /// Handles `SCRIPT::_RECORD_SCRIPT_INSTANCE_OUTCOME` for `instance_id`:
@@ -521,10 +524,12 @@ impl EncounterTracker {
     }
 
     /// Re-binds an already-confirmed `ScriptInstance` near `pos` to `new_instance_id` and cancels
-    /// any pending hand-off grace or teardown timer. Returns `Some((idx, moved))` if a confirmed
-    /// encounter was re-bound.
+    /// any pending hand-off grace or teardown timer. If the encounter has not yet alerted, also
+    /// updates `enc.source` to `new_source` so classification stays accurate. Returns
+    /// `Some((idx, moved))` if a confirmed encounter was re-bound.
     pub fn rebind_confirmed_near(
         &mut self,
+        new_source: SignalSource,
         new_instance_id: u32,
         pos: [f32; 3],
     ) -> Option<(usize, bool)> {
@@ -539,6 +544,9 @@ impl EncounterTracker {
         }) {
             let moved = distance_2d(enc.pos, pos) > 1.0 || (enc.pos[2] - pos[2]).abs() > 1.0;
             enc.instance_id = new_instance_id;
+            if !enc.alerted && new_source.is_script_instance() {
+                enc.source = new_source;
+            }
             enc.pos = pos;
             enc.teardown_pending = false;
             enc.grace_remaining_secs = None;
@@ -597,15 +605,21 @@ impl EncounterTracker {
             enc.age_secs += dt;
 
             // Refresh live position if attached to an entity.
+            let mut despawned_unalerted_sonar = false;
             if let Some(ent) = enc.entity {
                 match entity_pos(ent) {
                     Some(p) => enc.pos = p,
                     None => {
-                        // Entity despawned; clear thread tracking for SonarEntity so fallback TTL
-                        // can retire the marker even if the caller thread stays alive.
+                        // Entity despawned; drop unalerted SonarEntity immediately so it cannot
+                        // fire a phantom alert later, while keeping fallback TTL for already-alerted
+                        // markers.
                         enc.entity = None;
                         if enc.source == SignalSource::SonarEntity {
-                            enc.thread_id = 0;
+                            if !enc.alerted {
+                                despawned_unalerted_sonar = true;
+                            } else {
+                                enc.thread_id = 0;
+                            }
                         }
                     }
                 }
@@ -638,7 +652,8 @@ impl EncounterTracker {
                 && idle_secs > cfg.marker_ttl_secs;
             let too_far = !enc.source.is_test() && dist > despawn_range;
 
-            if grace_expired || thread_ended || ttl_expired || too_far {
+            if despawned_unalerted_sonar || grace_expired || thread_ended || ttl_expired || too_far
+            {
                 if enc.blip != 0 {
                     stale_blips.push(enc.blip);
                 }
@@ -650,7 +665,6 @@ impl EncounterTracker {
 
         let mut newly_alerted = Vec::new();
         let mut newly_activated = Vec::new();
-        let mut cooldown_positions = Vec::new();
         for idx in 0..self.encounters.len() {
             if !self.encounters[idx].confirmed
                 && self.encounters[idx].age_secs >= SCRIPT_INSTANCE_STABILIZE_SECS
@@ -676,16 +690,13 @@ impl EncounterTracker {
                     }
                     newly_alerted.push(idx);
                     if !is_test {
-                        cooldown_positions.push(pos);
+                        self.record_site_cooldown(pos);
                     }
                 }
             } else if !enc.active && enc.arrived {
                 self.encounters[idx].active = true;
                 newly_activated.push(idx);
             }
-        }
-        for pos in cooldown_positions {
-            self.record_site_cooldown(pos);
         }
 
         AdvanceResult {
@@ -1076,7 +1087,7 @@ mod tests {
 
         // Game retries at same site with new instance_id -> re-binds & clears teardown_pending.
         assert_eq!(
-            tracker.rebind_confirmed_near(0x2303, site),
+            tracker.rebind_confirmed_near(SignalSource::ScriptInstance, 0x2303, site),
             Some((0, false))
         );
         assert_eq!(tracker.encounters()[0].instance_id, 0x2303);
@@ -1371,7 +1382,10 @@ mod tests {
         assert_eq!(res.newly_alerted, vec![0]);
 
         // Sentinel 0xFFFF_FFFF must be rejected by both rebind and ingest.
-        assert_eq!(tracker.rebind_confirmed_near(u32::MAX, site), None);
+        assert_eq!(
+            tracker.rebind_confirmed_near(SignalSource::ScriptInstance, u32::MAX, site),
+            None
+        );
         assert_eq!(tracker.encounters()[0].instance_id, 0x5001);
         assert_eq!(
             tracker.ingest(
@@ -1392,7 +1406,7 @@ mod tests {
         // Valid rebind with a shifted position reports moved=true.
         let moved_site = [185.0, 0.0, 10.0];
         assert_eq!(
-            tracker.rebind_confirmed_near(0x5002, moved_site),
+            tracker.rebind_confirmed_near(SignalSource::ScriptInstance, 0x5002, moved_site),
             Some((0, true))
         );
         assert_eq!(tracker.encounters()[0].instance_id, 0x5002);
@@ -1978,10 +1992,231 @@ mod tests {
         assert_eq!(res.newly_alerted, vec![0]);
         assert_eq!(tracker.encounters()[0].category(), EventCategory::Ambient);
 
-        // Title transitions instance state to active (state >= 2) while player is still 120m away.
+        // Title transitions instance state to active (state == 2) while player is still 120m away.
         assert_eq!(tracker.mark_instance_active(0x3b02), Some(0));
         assert_eq!(tracker.encounters()[0].category(), EventCategory::Active);
         // Repeat calls are idempotent.
         assert_eq!(tracker.mark_instance_active(0x3b02), None);
+    }
+
+    #[test]
+    fn test_hotkey_markers_all_spawn_distinctly_without_dedup_collision() {
+        let mut tracker = EncounterTracker::new();
+        let cfg = default_cfg();
+        let player = [0.0, 0.0, 10.0];
+
+        // Exact Shift+F10 offsets and insertion order along +Y (20m, 60m, 100m N).
+        let tests = [
+            (SignalSource::TestActive, 20.0, EventCategory::Active),
+            (SignalSource::Test, 60.0, EventCategory::Ambient),
+            (SignalSource::TestRed, 100.0, EventCategory::Interactive),
+        ];
+        for (idx, (source, dy, expected_cat)) in tests.into_iter().enumerate() {
+            assert_eq!(
+                tracker.ingest(
+                    source,
+                    [player[0], player[1] + dy, player[2]],
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    player,
+                    cfg,
+                ),
+                IngestOutcome::Added {
+                    idx,
+                    evicted_blip: None,
+                }
+            );
+            assert_eq!(tracker.encounters()[idx].category(), expected_cat);
+        }
+        assert_eq!(tracker.encounters().len(), 3);
+
+        // Even if two distinct test categories are placed within DEDUP_RADIUS_M (e.g. 20m apart),
+        // they must not swallow each other.
+        let mut close_tracker = EncounterTracker::new();
+        assert_eq!(
+            close_tracker.ingest(
+                SignalSource::TestActive,
+                [0.0, 20.0, 10.0],
+                None,
+                0,
+                0,
+                0,
+                0,
+                0,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        assert_eq!(
+            close_tracker.ingest(
+                SignalSource::Test,
+                [0.0, 40.0, 10.0],
+                None,
+                0,
+                0,
+                0,
+                0,
+                0,
+                player,
+                cfg,
+            ),
+            IngestOutcome::Added {
+                idx: 1,
+                evicted_blip: None,
+            }
+        );
+        assert_eq!(close_tracker.encounters().len(), 2);
+    }
+
+    #[test]
+    fn despawned_deferred_sonar_entity_is_dropped_immediately_without_phantom_alert() {
+        let mut tracker = EncounterTracker::new();
+        let mut cfg = default_cfg();
+        cfg.max_range_m = 75.0;
+        cfg.marker_ttl_secs = 0.0; // timeout disabled
+
+        let player_far = [0.0, 0.0, 10.0];
+        let site = [180.0, 0.0, 10.0];
+
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::SonarEntity,
+                site,
+                Some([0x1234, 0x5678]),
+                42,
+                0,
+                0,
+                0,
+                0x1111,
+                player_far,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+
+        // Entity despawns while encounter is still unalerted -> dropped immediately.
+        let res1 = tracker.advance_and_prune(1.0, player_far, cfg, |_| true, |_| None);
+        assert!(res1.newly_alerted.is_empty());
+        assert!(tracker.encounters().is_empty());
+
+        // Driving right up to the old coordinates later produces no phantom alert.
+        let res2 = tracker.advance_and_prune(1.0, [170.0, 0.0, 10.0], cfg, |_| true, |_| None);
+        assert!(res2.newly_alerted.is_empty());
+    }
+
+    #[test]
+    fn simultaneous_deferred_range_entry_enforces_site_cooldown() {
+        let mut tracker = EncounterTracker::new();
+        let mut cfg = default_cfg();
+        cfg.max_range_m = 75.0;
+
+        let player_far = [0.0, 0.0, 10.0];
+        // Two deferred encounters 40m apart (> 35m dedup radius, < 45m cooldown radius).
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [160.0, 0.0, 10.0],
+                None,
+                6,
+                0x9001,
+                0,
+                0,
+                0x5b5eeffe,
+                player_far,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                [200.0, 0.0, 10.0],
+                None,
+                6,
+                0x9002,
+                0,
+                0,
+                0x5b5eeffe,
+                player_far,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 1,
+                evicted_blip: None,
+            }
+        );
+
+        // Both stabilize while out of range.
+        let res1 = tracker.advance_and_prune(2.0, player_far, cfg, |_| true, |_| None);
+        assert!(res1.newly_alerted.is_empty());
+
+        // Player enters within 75m of BOTH on the same poll (180m is 20m from each) ->
+        // only the first alerts; the second is suppressed by site cooldown.
+        let res2 = tracker.advance_and_prune(0.5, [180.0, 0.0, 10.0], cfg, |_| true, |_| None);
+        assert_eq!(res2.newly_alerted, vec![0]);
+    }
+
+    #[test]
+    fn deferred_rebind_updates_source_before_alerting() {
+        let mut tracker = EncounterTracker::new();
+        let mut cfg = default_cfg();
+        cfg.max_range_m = 75.0;
+
+        let player_far = [0.0, 0.0, 10.0];
+        let site = [180.0, 0.0, 10.0];
+
+        assert_eq!(
+            tracker.ingest(
+                SignalSource::ScriptInstance,
+                site,
+                None,
+                6,
+                0x9101,
+                0,
+                0,
+                0x5b5eeffe,
+                player_far,
+                cfg,
+            ),
+            IngestOutcome::Pending {
+                idx: 0,
+                evicted_blip: None,
+            }
+        );
+        let res1 = tracker.advance_and_prune(2.0, player_far, cfg, |_| true, |_| None);
+        assert!(res1.newly_alerted.is_empty());
+        assert_eq!(tracker.encounters()[0].category(), EventCategory::Ambient);
+
+        // Rebind to MiniMission while still unalerted -> upgrades source to MiniMission.
+        assert_eq!(
+            tracker.rebind_confirmed_near(SignalSource::MiniMission, 0x9102, site),
+            Some((0, false))
+        );
+        assert_eq!(
+            tracker.encounters()[0].category(),
+            EventCategory::Interactive
+        );
+
+        // Entering range now alerts as Interactive Encounter.
+        let res2 = tracker.advance_and_prune(0.5, [120.0, 0.0, 10.0], cfg, |_| true, |_| None);
+        assert_eq!(res2.newly_alerted, vec![0]);
+        assert_eq!(
+            tracker.encounters()[0].category(),
+            EventCategory::Interactive
+        );
     }
 }
