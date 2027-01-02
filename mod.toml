@@ -1,5 +1,5 @@
 name = "Encounter Radar"
-version = "0.5.0"
+version = "0.6.0"
 author = "auz"
 description = "Notifies you and adds persistent minimap and world-map markers when nearby ambient events or interactive encounters spawn."
 library = "libencounter_radar.so"

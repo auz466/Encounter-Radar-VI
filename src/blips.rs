@@ -21,11 +21,15 @@ use crate::natives::{BLIP_STYLE_OBJECTIVE, TITLE_BUILD_IMAGE_SIZE, TITLE_BUILD_T
 pub const STYLE_AMBIENT_WHITE: u32 = 0x4552_5301;
 /// Custom blip style hash for Interactive Encounters (red dot on minimap + world map).
 pub const STYLE_INTERACTIVE_RED: u32 = 0x4552_5302;
+/// Custom blip style hash for Active Encounters (gold dot on minimap + world map).
+pub const STYLE_ACTIVE_GOLD: u32 = 0x4552_5303;
 
 /// Custom hover label hash for Ambient Events (`"Ambient Event"`).
 pub const LABEL_AMBIENT_WHITE: u32 = 0x4552_4C01;
 /// Custom hover label hash for Interactive Encounters (`"Interactive Encounter"`).
 pub const LABEL_INTERACTIVE_RED: u32 = 0x4552_4C02;
+/// Custom hover label hash for Active Encounters (`"Active Encounter"`).
+pub const LABEL_ACTIVE_GOLD: u32 = 0x4552_4C03;
 
 // Verified build 1.0.2.1 RVAs and expected function prologues.
 const MAP_STYLE_TABLE_RVA: usize = 0x999_AA00;
@@ -48,9 +52,11 @@ const TEXT_ANY_TABLE: u64 = 0xFFFF_FFFE_A5B6_7FD4;
 
 const RGB_WHITE: u32 = 0x00FF_FFFF;
 const RGB_RED: u32 = 0x00FF_2828;
+const RGB_GOLD: u32 = 0x00FF_D700;
 
 const LABEL_WHITE_CSTR: &CStr = c"Ambient Event";
 const LABEL_RED_CSTR: &CStr = c"Interactive Encounter";
+const LABEL_GOLD_CSTR: &CStr = c"Active Encounter";
 
 #[repr(C)]
 struct MapColourComponent {
@@ -83,6 +89,7 @@ struct CustomStyle {
 struct StyleBundle {
     white: *const MapStyleRecord,
     red: *const MapStyleRecord,
+    gold: *const MapStyleRecord,
 }
 
 // SAFETY: `StyleBundle` holds immutable pointers into permanently leaked `CustomStyle` allocations
@@ -215,6 +222,11 @@ static TEXT_ENTRY_RED: TextEntry = TextEntry {
     text: LABEL_RED_CSTR.as_ptr(),
 };
 
+static TEXT_ENTRY_GOLD: TextEntry = TextEntry {
+    vtable: &raw const TEXT_ENTRY_VTABLE,
+    text: LABEL_GOLD_CSTR.as_ptr(),
+};
+
 /// Pass-through anchor link installed during `register()` to establish the `map_style_search`
 /// PengVIn detour chain before title threads start, allowing the active style link to be
 /// prepended on the first `tick()` via an atomic `head_slot` update with zero live code patching.
@@ -239,7 +251,10 @@ extern "win64" fn map_style_search_detour(
     key: u32,
 ) -> *const c_void {
     if STYLES_ACTIVE.load(Ordering::Acquire)
-        && (key == STYLE_AMBIENT_WHITE || key == STYLE_INTERACTIVE_RED)
+        && matches!(
+            key,
+            STYLE_AMBIENT_WHITE | STYLE_INTERACTIVE_RED | STYLE_ACTIVE_GOLD
+        )
         && let Some(bundle) = STYLES.get()
     {
         let table_slot = MAP_STYLE_TABLE_PTR.load(Ordering::Acquire);
@@ -248,10 +263,11 @@ extern "win64" fn map_style_search_detour(
         let is_style_table =
             table_slot != 0 && unsafe { *(table_slot as *const *const c_void) } == table;
         if is_style_table {
-            if key == STYLE_AMBIENT_WHITE {
-                return bundle.white.cast::<c_void>();
-            }
-            return bundle.red.cast::<c_void>();
+            return match key {
+                STYLE_AMBIENT_WHITE => bundle.white.cast::<c_void>(),
+                STYLE_INTERACTIVE_RED => bundle.red.cast::<c_void>(),
+                _ => bundle.gold.cast::<c_void>(),
+            };
         }
     }
     let orig = MAP_STYLE_SEARCH_ORIG.load(Ordering::Acquire);
@@ -266,8 +282,10 @@ extern "win64" fn map_style_search_detour(
 
 extern "win64" fn map_set_lookup_detour(set: *const c_void, key: u32) -> u8 {
     let effective_key = if STYLES_ACTIVE.load(Ordering::Acquire)
-        && (key == STYLE_AMBIENT_WHITE || key == STYLE_INTERACTIVE_RED)
-    {
+        && matches!(
+            key,
+            STYLE_AMBIENT_WHITE | STYLE_INTERACTIVE_RED | STYLE_ACTIVE_GOLD
+        ) {
         BLIP_STYLE_OBJECTIVE
     } else {
         key
@@ -291,6 +309,7 @@ extern "win64" fn text_lookup_detour(
         let entry: Option<*const TextEntry> = match hash {
             LABEL_AMBIENT_WHITE => Some(&raw const TEXT_ENTRY_WHITE),
             LABEL_INTERACTIVE_RED => Some(&raw const TEXT_ENTRY_RED),
+            LABEL_ACTIVE_GOLD => Some(&raw const TEXT_ENTRY_GOLD),
             _ => None,
         };
         if let Some(entry_ptr) = entry {
@@ -353,6 +372,14 @@ impl BlipHooks {
         }
     }
 
+    pub fn style_gold(&self) -> u32 {
+        if self.styles_ready.load(Ordering::Acquire) {
+            STYLE_ACTIVE_GOLD
+        } else {
+            0
+        }
+    }
+
     pub fn label_white(&self) -> u32 {
         if self.labels_ready.load(Ordering::Acquire) {
             LABEL_AMBIENT_WHITE
@@ -364,6 +391,14 @@ impl BlipHooks {
     pub fn label_red(&self) -> u32 {
         if self.labels_ready.load(Ordering::Acquire) {
             LABEL_INTERACTIVE_RED
+        } else {
+            0
+        }
+    }
+
+    pub fn label_gold(&self) -> u32 {
+        if self.labels_ready.load(Ordering::Acquire) {
+            LABEL_ACTIVE_GOLD
         } else {
             0
         }
@@ -405,6 +440,7 @@ impl BlipHooks {
         let _ = STYLES.get_or_init(|| StyleBundle {
             white: build_style(colour_vtable, RGB_WHITE),
             red: build_style(colour_vtable, RGB_RED),
+            gold: build_style(colour_vtable, RGB_GOLD),
         });
 
         let detours = &host.raw().detours;
@@ -425,7 +461,7 @@ impl BlipHooks {
                 host.log(
                     LogLevel::Info,
                     &format!(
-                        "installed built-in blip label detour: white={LABEL_AMBIENT_WHITE:#010x} red={LABEL_INTERACTIVE_RED:#010x}"
+                        "installed built-in blip label detour: white={LABEL_AMBIENT_WHITE:#010x} red={LABEL_INTERACTIVE_RED:#010x} gold={LABEL_ACTIVE_GOLD:#010x}"
                     ),
                 );
             }
@@ -523,7 +559,7 @@ impl BlipHooks {
                 host.log(
                     LogLevel::Info,
                     &format!(
-                        "activated built-in blip style detours: white={STYLE_AMBIENT_WHITE:#010x} red={STYLE_INTERACTIVE_RED:#010x}"
+                        "activated built-in blip style detours: white={STYLE_AMBIENT_WHITE:#010x} red={STYLE_INTERACTIVE_RED:#010x} gold={STYLE_ACTIVE_GOLD:#010x}"
                     ),
                 );
                 true
@@ -597,12 +633,13 @@ fn install_detour(
 
 #[cfg(test)]
 mod tests {
-    use super::{RGB_RED, RGB_WHITE, map_title_colour};
+    use super::{RGB_GOLD, RGB_RED, RGB_WHITE, map_title_colour};
 
     #[test]
     fn converts_rgb_to_title_bgr() {
         assert_eq!(map_title_colour(RGB_WHITE), 0x00FF_FFFF);
         assert_eq!(map_title_colour(RGB_RED), 0x0028_28FF);
+        assert_eq!(map_title_colour(RGB_GOLD), 0x0000_D7FF);
         assert_eq!(map_title_colour(0x123456), 0x0056_3412);
     }
 }
